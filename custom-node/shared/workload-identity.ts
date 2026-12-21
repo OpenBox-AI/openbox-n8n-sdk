@@ -19,7 +19,7 @@
  * Uses only Node's `crypto` — community nodes cannot carry runtime dependencies.
  */
 
-import { createHash, createPrivateKey, randomBytes, sign as cryptoSign, KeyObject } from 'crypto';
+import { createPrivateKey, randomBytes, sign as cryptoSign, KeyObject } from 'crypto';
 
 export const AUTH_BOOTSTRAP_PATH_V3 = '/api/v3/auth/bootstrap';
 export const WORKLOAD_TOKEN_HEADER = 'X-OpenBox-Workload-Token';
@@ -302,8 +302,12 @@ export interface WorkloadAuth {
 
 const _cache = new Map<string, CacheEntry>();
 
+// An in-process lookup key only: never stored, logged or sent. The credential
+// values are already held in memory by the caller, so they are used as-is
+// rather than hashed (a fast hash of a credential reads as weak password
+// hashing to static analysis, and buys nothing here).
 function cacheKey(apiUrl: string, apiKey: string, privateKeyPem: string): string {
-  return createHash('sha256').update(`${apiUrl}\0${apiKey}\0${normalizePrivateKeyPem(privateKeyPem)}`).digest('hex');
+  return `${apiUrl}\0${apiKey}\0${normalizePrivateKeyPem(privateKeyPem)}`;
 }
 
 export interface WorkloadCredential {

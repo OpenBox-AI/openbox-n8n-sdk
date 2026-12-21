@@ -236,8 +236,12 @@ function buildClientAssertion(key, document, issuedAt = Math.floor(Date.now() / 
     return `${signingInput}.${b64url(signature)}`;
 }
 const _cache = new Map();
+// An in-process lookup key only: never stored, logged or sent. The credential
+// values are already held in memory by the caller, so they are used as-is
+// rather than hashed (a fast hash of a credential reads as weak password
+// hashing to static analysis, and buys nothing here).
 function cacheKey(apiUrl, apiKey, privateKeyPem) {
-    return (0, crypto_1.createHash)('sha256').update(`${apiUrl}\0${apiKey}\0${normalizePrivateKeyPem(privateKeyPem)}`).digest('hex');
+    return `${apiUrl}\0${apiKey}\0${normalizePrivateKeyPem(privateKeyPem)}`;
 }
 async function acquire(http, cred, entry, onAuthority) {
     // Fail locally before any authority metadata is requested.
