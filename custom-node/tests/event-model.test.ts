@@ -56,6 +56,28 @@ describe('event model', () => {
     });
   });
 
+  it('sends the model response as activity_output on LLMCompleted, where output guardrails read it', async () => {
+    const mw = makeMiddleware();
+    const turn = { workflowId: 'wf-llm', runId: 'run-llm' };
+    await handleWrapModelCall(mw as never, turn, [['human', 'hi']], async () => ({
+      content: 'my card is 4111 1111 1111 1111',
+      response_metadata: { model_name: 'gpt-4o-mini' },
+      usage_metadata: { input_tokens: 5, output_tokens: 9 },
+    }));
+    const completed = sent(mw).find((e) => e.event_type === 'LLMCompleted')!;
+    expect(completed.activity_output).toEqual({
+      completion: 'my card is 4111 1111 1111 1111',
+      llm_model: 'gpt-4o-mini',
+      input_tokens: 5,
+      output_tokens: 9,
+      total_tokens: 14,
+      has_tool_calls: false,
+    });
+    // Core has no `completion` field; the answer is not sent twice.
+    expect(completed).not.toHaveProperty('completion');
+    expect(completed).toMatchObject({ llm_model: 'gpt-4o-mini', total_tokens: 14, status: 'completed' });
+  });
+
   it('closes a failed run with WorkflowFailed and the error', async () => {
     const mw = makeMiddleware();
     const turn = { workflowId: 'wf-2', runId: 'run-2' };

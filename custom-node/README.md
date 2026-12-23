@@ -188,8 +188,11 @@ Each run sends `WorkflowStarted`, one `SignalReceived` (`user_prompt`), an
 activity per model call (`llm_call`), tool call and memory operation, and closes
 with `WorkflowCompleted`, or `WorkflowFailed` when the run ended in an error.
 Lifecycle events carry `hook_trigger: false` and a per-run `sequence` number, so
-their order is explicit even when two share a millisecond. The final answer is
-sent as `activity_output`.
+their order is explicit even when two share a millisecond. Each model call's
+response (the completion text, model and token counts) is sent as the
+`activity_output` of its `LLMCompleted` event, where output guardrails and policies
+on `llm_call` read it, and the final answer as the `activity_output` of
+`WorkflowCompleted`.
 
 Approvals are polled by the run's workflow, run and activity ids. A decision Core
 returns for a *different* approval of the same activity halts the run instead of

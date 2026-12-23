@@ -327,7 +327,10 @@ export async function handleWrapModelCall(
       output_tokens: meta.output_tokens,
       total_tokens: meta.total_tokens,
       has_tool_calls: meta.has_tool_calls,
-      completion: meta.completion,
+      // The model's answer goes in `activity_output`, the key Core binds (it
+      // has no `completion` field), so output guardrails and policies on
+      // llm_call see it. Same shape as the Python SDK's LLMCompleted result.
+      activity_output: safeSerialize(meta),
     }));
 
     if (resp != null) {
