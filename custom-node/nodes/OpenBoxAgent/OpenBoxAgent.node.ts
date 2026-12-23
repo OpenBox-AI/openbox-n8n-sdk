@@ -37,7 +37,13 @@ import {
 } from 'n8n-workflow';
 
 import { testOpenBoxCredential } from '../../shared/credential-test';
-import { GovernanceAuthError } from '../../shared/openbox-client';
+import {
+  GovernanceAuthError,
+  GovernanceContractError,
+  GovernanceRefusalError,
+  findGovernanceHardError,
+  isWorkloadIdentityFailure,
+} from '../../shared/openbox-client';
 import {
   DatabaseDriverName,
   GovernanceBlockedError,
@@ -571,7 +577,15 @@ export class OpenBoxAgent implements INodeType {
             ],
             default: 'fail_open',
             description:
-              'What to do when OpenBox Core is unreachable or returns an error. Auth/signing failures (invalid API key) always stop the workflow regardless of this setting.',
+              'What to do when OpenBox Core is unreachable or returns an error, after up to 3 attempts. A refusal from Core (invalid credential, plan limit), a missing verdict or a workload identity failure always stops the workflow regardless of this setting.',
+          },
+          {
+            displayName: 'OpenRouter Provenance',
+            name: 'openRouterProvenance',
+            type: 'boolean',
+            default: false,
+            description:
+              'Whether to record which provider, region and model actually served each OpenRouter call, and its cost, as an observation-only span. A run that used OpenRouter waits up to 12 seconds for that record before it closes.',
           },
           {
             displayName: 'Tools to Exclude From Governance',
@@ -612,6 +626,7 @@ export class OpenBoxAgent implements INodeType {
       instrumentFileIo?: boolean;
       instrumentDatabases?: boolean;
       databaseDrivers?: DatabaseDriverName[];
+      openRouterProvenance?: boolean;
     };
     const events = new Set(
       governance.eventsToSend ?? ['chainStart', 'chainEnd', 'llmStart', 'llmEnd', 'toolStart', 'toolEnd'],
@@ -648,6 +663,10 @@ export class OpenBoxAgent implements INodeType {
       databases: (governance.instrumentDatabases ?? true)
         ? new Set(governance.databaseDrivers ?? ['pg', 'mysql2', 'mongodb', 'redis', 'ioredis'])
         : new Set(),
+      // Unset (option not added) falls back to OPENBOX_OPENROUTER_PROVENANCE.
+      ...(governance.openRouterProvenance !== undefined
+        ? { openRouterProvenance: governance.openRouterProvenance }
+        : {}),
     };
 
     // ── Build middleware FIRST ───────────────────────────────────────────────
@@ -1061,12 +1080,44 @@ function mapGovernanceError(
   ctx: IExecuteFunctions,
   itemIndex: number,
 ): void {
-  if (err instanceof GovernanceAuthError) {
+  // Found even when an LLM or tool client wrapped it (e.g. "Connection error.").
+  const hardError = findGovernanceHardError(err);
+  if (hardError instanceof GovernanceRefusalError) {
     throw new NodeOperationError(
       ctx.getNode(),
-      'OpenBox credential rejected by Core (401/403) — check the API key, Agent DID, and Agent Private Key.',
-      { itemIndex, description: err.message },
+      'OpenBox Core refused the request — the workflow was stopped',
+      { itemIndex, description: hardError.message },
     );
+  }
+  if (hardError instanceof GovernanceContractError) {
+    throw new NodeOperationError(
+      ctx.getNode(),
+      'OpenBox Core returned no usable verdict — the workflow was stopped rather than run ungoverned',
+      { itemIndex, description: hardError.message },
+    );
+  }
+  if (hardError instanceof GovernanceAuthError) {
+    if (isWorkloadIdentityFailure(hardError)) {
+      throw new NodeOperationError(
+        ctx.getNode(),
+        'OpenBox workload identity failed — the workflow was stopped rather than run ungoverned',
+        {
+          itemIndex,
+          description: `${hardError.message} Check that OpenBox Core and the agent's identity provider are reachable, and the Workload Private Key.`,
+        },
+      );
+    }
+    throw new NodeOperationError(
+      ctx.getNode(),
+      'OpenBox credential rejected (401/403) — check the API key and the Workload Private Key (or Agent DID and Agent Private Key).',
+      { itemIndex, description: hardError.message },
+    );
+  }
+  if (hardError) {
+    throw new NodeOperationError(ctx.getNode(), 'OpenBox governance stopped the workflow', {
+      itemIndex,
+      description: hardError.message,
+    });
   }
   if (err instanceof GovernanceHaltError) {
     // err.message is one of: "Activity rejected: ...", "Approval expired for
@@ -1083,11 +1134,12 @@ function mapGovernanceError(
     );
   }
   if (err instanceof GovernanceBlockedError) {
-    throw new NodeOperationError(
-      ctx.getNode(),
-      `OpenBox governance requires approval`,
-      { itemIndex, description: err.message },
-    );
+    // Titled by the verdict it carries: a BLOCK is not a pending approval.
+    const title =
+      err.verdict === 'require_approval' ? 'OpenBox governance requires approval'
+        : err.verdict === 'halt' ? 'OpenBox governance halted the workflow'
+          : 'OpenBox governance blocked the operation';
+    throw new NodeOperationError(ctx.getNode(), title, { itemIndex, description: err.message });
   }
   if (err instanceof GuardrailsValidationError) {
     throw new NodeOperationError(

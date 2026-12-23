@@ -10,7 +10,7 @@
 import { IExecuteFunctions } from 'n8n-workflow';
 
 import { openboxRequest, SoftGovernanceError } from '../openbox-client';
-import { GovernanceVerdictResponse, LangChainGovernanceEvent } from './types';
+import { GovernancePatch, GovernanceVerdictResponse, LangChainGovernanceEvent } from './types';
 
 export type OnApiError = 'fail_open' | 'fail_closed';
 
@@ -55,6 +55,8 @@ export interface ApprovalPollResponse {
   approval_expiration_time?: string;
   approvalExpirationTime?: string;
   expired?: boolean;
+  /** Remediation directive Core sends with a rejection (BLOCK). */
+  patch?: GovernancePatch;
   [key: string]: unknown;
 }
 
@@ -78,12 +80,12 @@ export class GovernanceClient {
 
   /**
    * evaluate_event() — POST a governance event and return the verdict.
-   * Returns null on soft (network/other) failures when onApiError is
-   * "fail_open" (the default) so callers can continue without governance
-   * rather than crashing the workflow. When "fail_closed", the failure is
-   * rethrown instead of silently degrading to ungoverned. Auth/signing
-   * failures (GovernanceAuthError, not a SoftGovernanceError) always
-   * propagate regardless of this setting.
+   * Returns null on soft (outage) failures — after openboxRequest's bounded
+   * retries — when onApiError is "fail_open" (the default) so callers can
+   * continue without governance rather than crashing the workflow, and logs
+   * that at ERROR. When "fail_closed", the failure is rethrown instead of
+   * silently degrading to ungoverned. A refusal, an auth/signing failure or a
+   * missing verdict (GovernanceHardError) always propagates.
    */
   async evaluateEvent(
     event: LangChainGovernanceEvent,
@@ -98,7 +100,13 @@ export class GovernanceClient {
         timeoutMs: this.timeoutMs,
       });
     } catch (err) {
-      if (err instanceof SoftGovernanceError && onApiError !== 'fail_closed') return null;
+      if (err instanceof SoftGovernanceError && onApiError !== 'fail_closed') {
+        // A fail-open is never silent.
+        this.executeFunctions.logger?.error(
+          `OpenBox governance unavailable — ${event.event_type} allowed without policy evaluation (fail_open): ${err.message}`,
+        );
+        return null;
+      }
       throw err;
     }
   }
@@ -114,13 +122,12 @@ export class GovernanceClient {
     approvalId?: string,
     onApiError: OnApiError = 'fail_open',
   ): Promise<ApprovalPollResponse | null> {
-    // If Core returned an approval_id in the evaluate response, use it as the
-    // poll key (mirrors Python SDK's exc.action_id pattern). Otherwise fall
-    // back to the triple (workflow_id, run_id, activity_id).
-    const pollKey = approvalId ?? activityId;
-    const reqBody = approvalId
-      ? { workflow_id: pollKey, run_id: pollKey, activity_id: pollKey }
-      : { workflow_id: workflowId, run_id: runId, activity_id: activityId };
+    // Core keys approval polls on (workflow_id, run_id, activity_id) and has
+    // no poll-by-id; the approval id is checked against the answer instead
+    // (see isDecisionForAnotherApproval). Sending the approval id in all
+    // three fields, as this used to, matched no approval at all.
+    void approvalId;
+    const reqBody = { workflow_id: workflowId, run_id: runId, activity_id: activityId };
     try {
       const data = await openboxRequest<ApprovalPollResponse>(this.executeFunctions, {
         method: 'POST',

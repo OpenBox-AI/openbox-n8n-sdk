@@ -6,6 +6,7 @@
  */
 
 import {
+  activityOptions,
   applyPiiRedaction,
   baseEventFields,
   buildEvent,
@@ -19,10 +20,12 @@ import {
   Turn,
 } from './hooks';
 import { toErrorInfo } from './error-info';
+import { releaseSequencer } from './event-sequence';
 import { pollApprovalOrHalt } from './hitl';
 import {
   addIgnoredPrefix,
   clearActivityAbort,
+  drainRoutingAttestations,
   getActivityAbortReason,
   hasActivityAbort,
   isActivityApproved,
@@ -107,7 +110,10 @@ export async function handleBeforeAgent(
             await pollApprovalOrHalt(mw, turn, sigActivityId, 'user_prompt', result.approvalId);
           }
         } catch (err) {
-          await sendOrphanClosure(mw, turn, 'ActivityCompleted', sigActivityId, 'user_prompt', err);
+          await sendOrphanClosure(mw, turn, 'ActivityCompleted', sigActivityId, 'user_prompt', err, {
+            signal_name: 'user_prompt',
+            signal_args: [userPrompt],
+          });
           throw err;
         }
       }
@@ -138,7 +144,32 @@ export async function handleAfterAgent(
   state: AgentState,
   failedWith?: Error,
 ): Promise<GovernanceVerdictResponse | null> {
+  try {
+    return await closeRun(mw, turn, state, failedWith);
+  } finally {
+    // The run is over however it ended — chain-end deselected, a failed close
+    // event, or a normal close — so its per-run state goes: the sequencer
+    // (otherwise only released while building WorkflowCompleted/WorkflowFailed)
+    // and any lingering activity registrations. Mirrors Python SDK's
+    // span_processor.unregister_workflow(workflow_id).
+    releaseSequencer(turn.runId);
+    unregisterWorkflow(turn.workflowId);
+  }
+}
+
+async function closeRun(
+  mw: OpenBoxLangChainMiddleware,
+  turn: Turn,
+  state: AgentState,
+  failedWith?: Error,
+): Promise<GovernanceVerdictResponse | null> {
+  // No close event, so the session stays open and nothing needs to wait.
   if (!mw._config.sendChainEndEvent) return null;
+
+  // This run's OpenRouter provenance still being collected belongs to its
+  // session: Core drops spans that arrive after it closes. Only this run's
+  // lookups are waited on; a run with no OpenRouter call returns at once.
+  await drainRoutingAttestations(turn.runId);
 
   const messages = state.messages ?? [];
   let lastContent: unknown = null;
@@ -147,15 +178,23 @@ export async function handleAfterAgent(
     lastContent = lastMsg?.content ?? null;
   }
 
-  const verdict = await evaluate(mw, buildEvent(mw, turn, 'WorkflowCompleted', `${turn.runId}-wf`, mw._workflowType, {
-    workflow_output: safeSerialize({ result: lastContent }),
+  const output = safeSerialize({ result: lastContent });
+
+  // A run that ended in an error closes as `WorkflowFailed`, not
+  // `WorkflowCompleted` with `status: 'failed'`: Core derives the session's
+  // status from the event type alone, so the latter recorded a failed run as
+  // a clean success.
+  const eventType = failedWith ? 'WorkflowFailed' : 'WorkflowCompleted';
+
+  const verdict = await evaluate(mw, buildEvent(mw, turn, eventType, `${turn.runId}-wf`, mw._workflowType, {
+    // `activity_output` is the key Core binds (its payload has no
+    // workflow_output field, so the final answer used to be dropped);
+    // `workflow_output` is kept for anything reading the raw event stream.
+    activity_output: output,
+    workflow_output: output,
     status: failedWith ? 'failed' : 'completed',
     ...(failedWith ? { error: toErrorInfo(failedWith) } : {}),
   }));
-
-  // Clean up any lingering activity registrations for this workflow.
-  // Mirrors Python SDK's span_processor.unregister_workflow(workflow_id).
-  unregisterWorkflow(turn.workflowId);
   return verdict;
 }
 
@@ -209,7 +248,10 @@ export async function handleWrapModelCall(
       }
     } catch (err) {
       if (mw._config.sendLlmEndEvent) {
-        await sendOrphanClosure(mw, turn, 'LLMCompleted', activityId, 'llm_call', err);
+        await sendOrphanClosure(mw, turn, 'LLMCompleted', activityId, 'llm_call', err, {
+          activity_input: [{ prompt: promptText }],
+          prompt: promptText,
+        });
       }
       throw err;
     }
@@ -230,7 +272,7 @@ export async function handleWrapModelCall(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // Call the model — https.request patch fires automatically
@@ -302,7 +344,10 @@ export async function handleWrapModelCall(
       output_tokens: meta.output_tokens,
       total_tokens: meta.total_tokens,
       has_tool_calls: meta.has_tool_calls,
-      completion: meta.completion,
+      // The model's answer goes in `activity_output`, the key Core binds (it
+      // has no `completion` field), so output guardrails and policies on
+      // llm_call see it. Same shape as the Python SDK's LLMCompleted result.
+      activity_output: safeSerialize(meta),
     }));
 
     if (resp != null) {
@@ -349,7 +394,7 @@ export async function handleWrapMemoryOp<T>(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // Capture result so ActivityCompleted can include activity_output.

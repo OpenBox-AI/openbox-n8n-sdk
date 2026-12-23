@@ -12,7 +12,7 @@
  * These tests run against a REAL http server through a REAL http.request, so
  * they exercise the actual patched module rather than a mock of it.
  */
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import * as http from 'node:http';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -118,6 +118,44 @@ describe('HTTP instrumentation body replay', () => {
       const res = await runWithActivity(activityId, () => withTimeout(get('/governed')));
       expect(res.status).toBe(200);
       expect(res.body).toBe(BODY);
+    } finally {
+      unregisterActivity(activityId);
+    }
+  });
+});
+
+// ── The SDK's own traffic is never governed ──────────────────────────────────
+describe('SDK-internal requests inside an activity', () => {
+  it('are not captured as hook spans, while the same request outside runInternal is', async () => {
+    const { runInternal } = await import('../shared/ignored-urls');
+    // Every hook evaluation starts by reading the credential, so a call here
+    // means the request was captured and sent for governance.
+    const getCredentials = vi.fn(async () => { throw new Error('no credential in this test'); });
+    const activityId = 'act-internal-1';
+    registerActivity(
+      activityId,
+      {
+        source: 'workflow-telemetry', workflow_id: 'wf-1', run_id: 'run-1', workflow_type: 'test',
+        task_queue: 'test', session_id: 'sess-1', event_type: 'ActivityStarted',
+        activity_id: activityId, activity_type: 'test_tool',
+      } as never,
+      { getNode: () => ({ name: 'test' }), getCredentials } as never,
+      'trace-1',
+      {
+        hitl: { enabled: false, pollIntervalMs: 1000, timeoutMs: 1000 },
+        onApiError: 'fail_open',
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+        requestTimeoutMs: 2000,
+      } as never,
+    );
+    try {
+      // As a workload token refresh inside a tool call: a URL never registered.
+      const internal = await runWithActivity(activityId, () => runInternal(() => withTimeout(get('/token'))));
+      expect(internal.body).toBe(BODY);
+      expect(getCredentials).not.toHaveBeenCalled();
+
+      await runWithActivity(activityId, () => withTimeout(get('/tool-call')));
+      expect(getCredentials).toHaveBeenCalled();
     } finally {
       unregisterActivity(activityId);
     }

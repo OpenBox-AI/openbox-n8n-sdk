@@ -5,7 +5,7 @@
  * handle_wrap_tool_call: ToolStarted → execute tool → ToolCompleted.
  */
 
-import { baseEventFields, buildEvent, evaluate, extractGovernanceBlocked, sendOrphanClosure, Turn } from './hooks';
+import { activityOptions, baseEventFields, buildEvent, evaluate, extractGovernanceBlocked, sendOrphanClosure, Turn } from './hooks';
 import { toErrorInfo } from './error-info';
 import {
   clearActivityAbort,
@@ -64,7 +64,11 @@ export async function handleWrapToolCall(
         // completion event sent at all — a true orphan on Core. Close it
         // with the same activity id before rethrowing.
         if (mw._config.sendToolEndEvent) {
-          await sendOrphanClosure(mw, turn, 'ToolCompleted', activityId, toolName, err);
+          await sendOrphanClosure(mw, turn, 'ToolCompleted', activityId, toolName, err, {
+            activity_input: [safeSerialize(toolArgs)],
+            tool_name: toolName,
+            tool_type: toolType,
+          });
         }
         throw err;
       }
@@ -81,7 +85,7 @@ export async function handleWrapToolCall(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // ── Execute tool ─────────────────────────────────────────────────────────────

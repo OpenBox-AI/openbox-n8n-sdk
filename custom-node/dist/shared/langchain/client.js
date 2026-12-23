@@ -57,12 +57,12 @@ class GovernanceClient {
     }
     /**
      * evaluate_event() — POST a governance event and return the verdict.
-     * Returns null on soft (network/other) failures when onApiError is
-     * "fail_open" (the default) so callers can continue without governance
-     * rather than crashing the workflow. When "fail_closed", the failure is
-     * rethrown instead of silently degrading to ungoverned. Auth/signing
-     * failures (GovernanceAuthError, not a SoftGovernanceError) always
-     * propagate regardless of this setting.
+     * Returns null on soft (outage) failures — after openboxRequest's bounded
+     * retries — when onApiError is "fail_open" (the default) so callers can
+     * continue without governance rather than crashing the workflow, and logs
+     * that at ERROR. When "fail_closed", the failure is rethrown instead of
+     * silently degrading to ungoverned. A refusal, an auth/signing failure or a
+     * missing verdict (GovernanceHardError) always propagates.
      */
     async evaluateEvent(event, onApiError = 'fail_open') {
         try {
@@ -75,8 +75,11 @@ class GovernanceClient {
             });
         }
         catch (err) {
-            if (err instanceof openbox_client_1.SoftGovernanceError && onApiError !== 'fail_closed')
+            if (err instanceof openbox_client_1.SoftGovernanceError && onApiError !== 'fail_closed') {
+                // A fail-open is never silent.
+                this.executeFunctions.logger?.error(`OpenBox governance unavailable — ${event.event_type} allowed without policy evaluation (fail_open): ${err.message}`);
                 return null;
+            }
             throw err;
         }
     }
@@ -85,13 +88,12 @@ class GovernanceClient {
      * Mirrors openbox_langgraph.client.GovernanceClient.poll_approval().
      */
     async pollApproval(workflowId, runId, activityId, approvalId, onApiError = 'fail_open') {
-        // If Core returned an approval_id in the evaluate response, use it as the
-        // poll key (mirrors Python SDK's exc.action_id pattern). Otherwise fall
-        // back to the triple (workflow_id, run_id, activity_id).
-        const pollKey = approvalId ?? activityId;
-        const reqBody = approvalId
-            ? { workflow_id: pollKey, run_id: pollKey, activity_id: pollKey }
-            : { workflow_id: workflowId, run_id: runId, activity_id: activityId };
+        // Core keys approval polls on (workflow_id, run_id, activity_id) and has
+        // no poll-by-id; the approval id is checked against the answer instead
+        // (see isDecisionForAnotherApproval). Sending the approval id in all
+        // three fields, as this used to, matched no approval at all.
+        void approvalId;
+        const reqBody = { workflow_id: workflowId, run_id: runId, activity_id: activityId };
         try {
             const data = await (0, openbox_client_1.openboxRequest)(this.executeFunctions, {
                 method: 'POST',
