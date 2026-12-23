@@ -15,21 +15,24 @@
  * returns the provider that served the request, the region it was processed
  * in, what it cost, whether a key of yours was used, and — when a provider
  * failed — the fallback attempts that preceded it. This module reads that
- * record for every governed model call so OpenBox can do three things with
- * it that OpenRouter alone cannot:
+ * record for every governed model call so OpenBox can do two things with it
+ * that OpenRouter alone cannot:
  *
- *   1. **Enforce** it. The record lands on a span, so a policy can refuse a
- *      call served outside an approved provider set or region.
- *   2. **Attest** it. The record travels in span attributes, which are what
+ *   1. **Attest** it. The record travels in span attributes, which are what
  *      Core hashes into the session's Merkle tree — so it is sealed under the
  *      signed session root and cannot be edited after the fact.
- *   3. **Check the promise.** The routing the caller ASKED for travels with
+ *   2. **Check the promise.** The routing the caller ASKED for travels with
  *      it, so "only anthropic" versus what actually served the call is a
  *      comparison anyone can make, not a claim they have to believe.
  *
+ * It is observation only. The record describes a call that has already been
+ * served, so a verdict on its span is recorded, never enforced: nothing here
+ * can refuse a call.
+ *
  * Reading the record costs one HTTP call per model call, made after the model
  * call has already returned, so it is never on the critical path of the
- * answer. Without an OpenRouter key it is silently off.
+ * answer. It is off unless enabled, and without an OpenRouter key it is
+ * silently skipped.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.extractRequestedRouting = extractRequestedRouting;
@@ -47,7 +50,6 @@ exports.provenanceAttributes = provenanceAttributes;
 const _timersMod = 'timers';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { setTimeout: _setTimeout, clearTimeout: _clearTimeout } = require(_timersMod);
-const residency_1 = require("./residency");
 const GENERATION_PATH = '/api/v1/generation';
 /**
  * Read the routing constraints out of a request body.
@@ -189,7 +191,7 @@ function asString(value) {
     return typeof value === 'string' && value.trim() !== '' ? value : null;
 }
 /** Normalize OpenRouter's generation record, tolerating fields it may omit. */
-function normalizeGenerationRecord(generationId, raw, requested, requestedModel = null, residency = null) {
+function normalizeGenerationRecord(generationId, raw, requested, requestedModel = null) {
     const root = (raw != null && typeof raw === 'object' ? raw : {});
     // The endpoint wraps the record in `data`.
     const record = (root.data != null && typeof root.data === 'object'
@@ -231,9 +233,6 @@ function normalizeGenerationRecord(generationId, raw, requested, requestedModel 
         honored: isRoutingHonored(provider, requested),
         requestedModel,
         modelHonored: isModelHonored(model, requestedModel, requested?.models),
-        residency,
-        regionHonored: (0, residency_1.isRegionApproved)(dataRegion, residency),
-        ownKeyHonored: (0, residency_1.isOwnKeyHonored)(isByok, residency),
     };
 }
 /**
@@ -287,28 +286,35 @@ function recordFromResponse(generationId, responseBody, requested, requestedMode
  *
  * Returns null rather than throwing: provenance is evidence, and failing to
  * collect it must never fail the run that produced it. The record can lag the
- * response by a moment, so a 404 is retried once.
+ * response by a moment, so a 404 is retried on a backoff, up to `deadline`.
  */
-async function fetchGenerationRecord(generationId, requested, opts, requestedModel = null, residency = null) {
+async function fetchGenerationRecord(generationId, requested, opts, requestedModel = null) {
     const base = (opts.baseUrl ?? 'https://openrouter.ai').replace(/\/$/, '');
     const url = `${base}${GENERATION_PATH}?id=${encodeURIComponent(generationId)}`;
     const timeoutMs = opts.timeoutMs ?? 4_000;
+    const deadline = opts.deadline ?? Number.POSITIVE_INFINITY;
     // OpenRouter writes the generation record shortly after the response, not
-    // with it: measured 404 at +0ms and at +400ms, present a moment later. Since
-    // this runs in the background, it can afford to wait properly rather than
-    // give up and lose the evidence.
+    // with it: measured 404 at +0ms and at +400ms, present a moment later. It
+    // runs in the background, but a run's close waits for it, so it stops at the
+    // deadline and the caller reports what the response itself carried.
     const backoffMs = opts.backoffMs ?? [300, 700, 1_500, 2_500, 4_000];
     for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
         if (attempt > 0) {
+            const wait = backoffMs[attempt - 1];
+            if (Date.now() + wait >= deadline)
+                return null;
             // Deliberately NOT unref'd. These waits are what keeps the process alive
             // while evidence is still being collected — with them unref'd, Node
             // exited mid-collection and two of three model calls in a run lost their
             // provenance. The schedule is bounded, so this cannot hold a process
             // open indefinitely.
-            await new Promise((resolve) => _setTimeout(resolve, backoffMs[attempt - 1]));
+            await new Promise((resolve) => _setTimeout(resolve, wait));
         }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0)
+            return null;
         const controller = new AbortController();
-        const timer = _setTimeout(() => controller.abort(), timeoutMs);
+        const timer = _setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
         timer.unref?.();
         try {
             let init = {
@@ -324,7 +330,7 @@ async function fetchGenerationRecord(generationId, requested, opts, requestedMod
             if (!response.ok)
                 return null;
             const body = (await response.json());
-            return normalizeGenerationRecord(generationId, body, requested, requestedModel, residency);
+            return normalizeGenerationRecord(generationId, body, requested, requestedModel);
         }
         catch {
             continue; // transient — the loop's backoff is the retry
@@ -396,15 +402,5 @@ function provenanceAttributes(p) {
     put('openbox.model.requested', p.requestedModel);
     if (p.modelHonored != null)
         attrs['openbox.model.honored'] = p.modelHonored;
-    // The residency claim travels WITH the record it is judged against, not only
-    // on the pre-flight span, so the comparison is legible from this one span
-    // alone — a reader (or a policy) holding the provenance row should not have
-    // to go and find the routing row to learn what the approved list was.
-    if (p.residency != null)
-        Object.assign(attrs, (0, residency_1.residencyAttributes)(p.residency));
-    if (p.regionHonored != null)
-        attrs['openbox.residency.region_honored'] = p.regionHonored;
-    if (p.ownKeyHonored != null)
-        attrs['openbox.residency.own_key_honored'] = p.ownKeyHonored;
     return attrs;
 }

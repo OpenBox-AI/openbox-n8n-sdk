@@ -62,7 +62,7 @@ async function handleWrapToolCall(mw, turn, toolName, toolArgs, handler) {
         event_type: 'ActivityStarted',
         activity_id: activityId,
         activity_type: toolName,
-    }, mw._client.executeFunctions, turn.workflowId, { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 });
+    }, mw._client.executeFunctions, turn.workflowId, (0, hooks_1.activityOptions)(mw));
     // ── Execute tool ─────────────────────────────────────────────────────────────
     let toolResult;
     // Capture approval state before unregisterActivity clears it in the finally block.

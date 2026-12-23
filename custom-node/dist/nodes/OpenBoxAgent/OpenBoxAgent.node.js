@@ -531,7 +531,14 @@ class OpenBoxAgent {
                             { name: 'Fail Closed (Stop the Workflow)', value: 'fail_closed' },
                         ],
                         default: 'fail_open',
-                        description: 'What to do when OpenBox Core is unreachable or returns an error. Auth/signing failures (invalid API key) always stop the workflow regardless of this setting.',
+                        description: 'What to do when OpenBox Core is unreachable or returns an error, after up to 3 attempts. A refusal from Core (invalid credential, plan limit), a missing verdict or a workload identity failure always stops the workflow regardless of this setting.',
+                    },
+                    {
+                        displayName: 'OpenRouter Provenance',
+                        name: 'openRouterProvenance',
+                        type: 'boolean',
+                        default: false,
+                        description: 'Whether to record which provider, region and model actually served each OpenRouter call, and its cost, as an observation-only span. Adds a short wait (at most a few seconds) before the run closes.',
                     },
                     {
                         displayName: 'Tools to Exclude From Governance',
@@ -592,6 +599,10 @@ class OpenBoxAgent {
             databases: (governance.instrumentDatabases ?? true)
                 ? new Set(governance.databaseDrivers ?? ['pg', 'mysql2', 'mongodb', 'redis', 'ioredis'])
                 : new Set(),
+            // Unset (option not added) falls back to OPENBOX_OPENROUTER_PROVENANCE.
+            ...(governance.openRouterProvenance !== undefined
+                ? { openRouterProvenance: governance.openRouterProvenance }
+                : {}),
         };
         // ── Build middleware FIRST ───────────────────────────────────────────────
         // Constructing it installs the fetch/http/db instrumentation, and that has
@@ -934,8 +945,28 @@ class OpenBoxAgent {
 exports.OpenBoxAgent = OpenBoxAgent;
 // ── Governance error → NodeOperationError ─────────────────────────────────────
 function mapGovernanceError(err, ctx, itemIndex) {
-    if (err instanceof openbox_client_1.GovernanceAuthError) {
-        throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox credential rejected (401/403) — check the API key and the Workload Private Key (or Agent DID and Agent Private Key).', { itemIndex, description: err.message });
+    // Found even when an LLM or tool client wrapped it (e.g. "Connection error.").
+    const hardError = (0, openbox_client_1.findGovernanceHardError)(err);
+    if (hardError instanceof openbox_client_1.GovernanceRefusalError) {
+        throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox Core refused the request — the workflow was stopped', { itemIndex, description: hardError.message });
+    }
+    if (hardError instanceof openbox_client_1.GovernanceContractError) {
+        throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox Core returned no usable verdict — the workflow was stopped rather than run ungoverned', { itemIndex, description: hardError.message });
+    }
+    if (hardError instanceof openbox_client_1.GovernanceAuthError) {
+        if ((0, openbox_client_1.isWorkloadIdentityFailure)(hardError)) {
+            throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox workload identity failed — the workflow was stopped rather than run ungoverned', {
+                itemIndex,
+                description: `${hardError.message} Check that OpenBox Core and the agent's identity provider are reachable, and the Workload Private Key.`,
+            });
+        }
+        throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox credential rejected (401/403) — check the API key and the Workload Private Key (or Agent DID and Agent Private Key).', { itemIndex, description: hardError.message });
+    }
+    if (hardError) {
+        throw new n8n_workflow_1.NodeOperationError(ctx.getNode(), 'OpenBox governance stopped the workflow', {
+            itemIndex,
+            description: hardError.message,
+        });
     }
     if (err instanceof langchain_1.GovernanceHaltError) {
         // err.message is one of: "Activity rejected: ...", "Approval expired for

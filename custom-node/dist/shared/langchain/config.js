@@ -8,6 +8,7 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_APPROVAL_MAX_WAIT_MS = exports.ALL_DATABASE_DRIVERS = void 0;
+exports.envFlag = envFlag;
 exports.mergeConfig = mergeConfig;
 exports.ALL_DATABASE_DRIVERS = ['pg', 'mysql2', 'mongodb', 'redis', 'ioredis'];
 const consoleLogger = {
@@ -28,6 +29,12 @@ function envNumber(name) {
         return undefined;
     const n = Number(raw);
     return Number.isFinite(n) ? n : undefined;
+}
+/** True only for an explicit 1/true/yes/on. */
+function envFlag(name) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const env = require('process').env;
+    return ['1', 'true', 'yes', 'on'].includes((env[name] ?? '').trim().toLowerCase());
 }
 /**
  * Default HITL max wait — 1 hour, comfortably above the typical server-side
@@ -72,6 +79,7 @@ function mergeConfig(opts) {
         instrumentFileIo: opts.instrumentFileIo ?? false,
         instrumentDatabases: opts.instrumentDatabases ?? true,
         databases,
+        openRouterProvenance: opts.openRouterProvenance ?? envFlag('OPENBOX_OPENROUTER_PROVENANCE'),
         logger: opts.logger ?? consoleLogger,
     };
 }

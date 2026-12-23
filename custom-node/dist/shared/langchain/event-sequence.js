@@ -31,6 +31,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.EventSequencer = void 0;
 exports.sequencerFor = sequencerFor;
 exports.releaseSequencer = releaseSequencer;
+exports.hasSequencer = hasSequencer;
 exports.resetSequencers = resetSequencers;
 exports.findSequenceViolations = findSequenceViolations;
 exports.isMonotonic = isMonotonic;
@@ -138,6 +139,10 @@ function sequencerFor(runId) {
 /** Drop a finished run's state. Called when its workflow closes. */
 function releaseSequencer(runId) {
     _sequencers.delete(runId);
+}
+/** Whether a run's ordering state is still held (diagnostics and tests). */
+function hasSequencer(runId) {
+    return _sequencers.has(runId);
 }
 /** Test hook: forget every run. */
 function resetSequencers() {

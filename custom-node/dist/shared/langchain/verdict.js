@@ -15,6 +15,8 @@ exports.formatActivityRejectedMessage = formatActivityRejectedMessage;
 exports.awaitedApprovalId = awaitedApprovalId;
 exports.isDecisionForAnotherApproval = isDecisionForAnotherApproval;
 exports.enforceVerdict = enforceVerdict;
+exports.isKnownDecision = isKnownDecision;
+exports.approvalDecision = approvalDecision;
 exports.verdictFromString = verdictFromString;
 class GovernanceHaltError extends Error {
     constructor(message) {
@@ -170,6 +172,40 @@ function enforceVerdict(response, phase) {
         return { requiresHitl: true, approvalId: awaitedApprovalId(response) };
     }
     return { requiresHitl: false };
+}
+/**
+ * Every decision name Core sends (v1.1 verdicts + v1.0 actions), normalized as
+ * `verdictFromString` normalizes them. The base SDKs' known-decision set.
+ */
+const KNOWN_DECISIONS = new Set([
+    'allow',
+    'constrain',
+    'require_approval',
+    'request_approval',
+    'block',
+    'halt',
+    'continue',
+    'stop',
+]);
+/** True when `value` is a decision name Core sends — not a blank, a typo, or a name this node does not know. */
+function isKnownDecision(value) {
+    return typeof value === 'string' && KNOWN_DECISIONS.has(value.trim().toLowerCase().replace(/-/g, '_'));
+}
+/**
+ * The decision an approval poll carries, or null while it is still pending.
+ *
+ * Strict, unlike `verdictFromString`: at the human-approval trust boundary a
+ * missing, blank or unknown decision is still pending — never an approval
+ * (the base SDKs' ApprovalResult rule). `action` wins over `verdict` when both
+ * are present, as in the base SDKs; `arm` is read last.
+ */
+function approvalDecision(response) {
+    for (const candidate of [response.action, response.verdict, response.arm]) {
+        if (typeof candidate !== 'string' || candidate.trim() === '')
+            continue;
+        return isKnownDecision(candidate) ? verdictFromString(candidate.trim()) : null;
+    }
+    return null;
 }
 function verdictFromString(value) {
     if (typeof value !== 'string')

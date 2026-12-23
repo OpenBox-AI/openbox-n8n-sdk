@@ -57,12 +57,12 @@ class GovernanceClient {
     }
     /**
      * evaluate_event() — POST a governance event and return the verdict.
-     * Returns null on soft (network/other) failures when onApiError is
-     * "fail_open" (the default) so callers can continue without governance
-     * rather than crashing the workflow. When "fail_closed", the failure is
-     * rethrown instead of silently degrading to ungoverned. Auth/signing
-     * failures (GovernanceAuthError, not a SoftGovernanceError) always
-     * propagate regardless of this setting.
+     * Returns null on soft (outage) failures — after openboxRequest's bounded
+     * retries — when onApiError is "fail_open" (the default) so callers can
+     * continue without governance rather than crashing the workflow, and logs
+     * that at ERROR. When "fail_closed", the failure is rethrown instead of
+     * silently degrading to ungoverned. A refusal, an auth/signing failure or a
+     * missing verdict (GovernanceHardError) always propagates.
      */
     async evaluateEvent(event, onApiError = 'fail_open') {
         try {
@@ -75,8 +75,11 @@ class GovernanceClient {
             });
         }
         catch (err) {
-            if (err instanceof openbox_client_1.SoftGovernanceError && onApiError !== 'fail_closed')
+            if (err instanceof openbox_client_1.SoftGovernanceError && onApiError !== 'fail_closed') {
+                // A fail-open is never silent.
+                this.executeFunctions.logger?.error(`OpenBox governance unavailable — ${event.event_type} allowed without policy evaluation (fail_open): ${err.message}`);
                 return null;
+            }
             throw err;
         }
     }

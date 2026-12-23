@@ -8,6 +8,7 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.turnFromError = turnFromError;
+exports.activityOptions = activityOptions;
 exports.baseEventFields = baseEventFields;
 exports.buildEvent = buildEvent;
 exports.evaluate = evaluate;
@@ -36,6 +37,16 @@ function turnFromError(err) {
         return undefined;
     const turn = err.__obTurn;
     return turn;
+}
+/** The span-processor options every governed activity is registered with. */
+function activityOptions(mw) {
+    return {
+        hitl: mw._config.hitl,
+        onApiError: mw._config.onApiError,
+        logger: mw._config.logger,
+        requestTimeoutMs: mw._config.governanceTimeout * 1000,
+        openRouterProvenance: mw._config.openRouterProvenance,
+    };
 }
 function baseEventFields(mw, turn) {
     return {

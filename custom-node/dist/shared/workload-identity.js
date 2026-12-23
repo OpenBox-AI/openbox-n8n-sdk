@@ -31,6 +31,7 @@ exports.getWorkloadAuth = getWorkloadAuth;
 exports.invalidateWorkloadToken = invalidateWorkloadToken;
 exports.resetWorkloadCache = resetWorkloadCache;
 const crypto_1 = require("crypto");
+const ignored_urls_1 = require("./ignored-urls");
 exports.AUTH_BOOTSTRAP_PATH_V3 = '/api/v3/auth/bootstrap';
 exports.WORKLOAD_TOKEN_HEADER = 'X-OpenBox-Workload-Token';
 exports.CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
@@ -243,18 +244,18 @@ const _cache = new Map();
 function cacheKey(apiUrl, apiKey, privateKeyPem) {
     return `${apiUrl}\0${apiKey}\0${normalizePrivateKeyPem(privateKeyPem)}`;
 }
-async function acquire(http, cred, entry, onAuthority) {
+async function acquire(http, cred, entry) {
     // Fail locally before any authority metadata is requested.
     const key = loadWorkloadPrivateKey(cred.privateKeyPem);
     let document = entry.document;
     if (document == null) {
         let response;
         try {
-            response = await http({
+            response = await (0, ignored_urls_1.runInternal)(() => http({
                 method: 'GET',
                 url: `${cred.apiUrl}${exports.AUTH_BOOTSTRAP_PATH_V3}`,
                 headers: { ...cred.coreHeaders, Accept: 'application/json' },
-            });
+            }));
         }
         catch (err) {
             throw new WorkloadIdentityError('network', `OpenBox workload identity bootstrap is unavailable (${err instanceof Error ? err.message : String(err)}).`);
@@ -264,10 +265,12 @@ async function acquire(http, cred, entry, onAuthority) {
             entry.unavailableUntil = Date.now() + UNAVAILABLE_RETRY_MS;
             return null;
         }
-        // Before the token exchange: the Keycloak call must never be captured as
-        // a hook span of whatever activity happens to be running.
-        onAuthority(document);
     }
+    // Before every token exchange — first or refresh, whoever filled the cache
+    // (the credential test included): the issuer is never captured as a hook
+    // span of whatever activity happens to be running. The exchange itself also
+    // runs as internal traffic, so this holds even for a URL we never saw.
+    (0, ignored_urls_1.addIgnoredPrefix)(document.issuer);
     const body = new URLSearchParams([
         ['grant_type', 'client_credentials'],
         ['client_id', document.clientId],
@@ -275,14 +278,15 @@ async function acquire(http, cred, entry, onAuthority) {
         ['client_assertion', buildClientAssertion(key, document)],
     ]).toString();
     const startedAt = Date.now();
+    const tokenEndpoint = document.tokenEndpoint;
     let response;
     try {
-        response = await http({
+        response = await (0, ignored_urls_1.runInternal)(() => http({
             method: 'POST',
-            url: document.tokenEndpoint,
+            url: tokenEndpoint,
             headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
             body,
-        });
+        }));
     }
     catch (err) {
         throw new WorkloadIdentityError('network', `Keycloak workload token exchange is unavailable (${err instanceof Error ? err.message : String(err)}).`);
@@ -299,9 +303,10 @@ async function acquire(http, cred, entry, onAuthority) {
 /**
  * The workload token for this credential, acquiring or renewing it when
  * needed. `null` when Core has no v3 authority for the agent (legacy path).
- * Concurrent callers share one acquisition.
+ * Concurrent callers share one acquisition. The bootstrap and the token
+ * exchange are never captured by the HTTP instrumentation.
  */
-async function getWorkloadAuth(http, cred, onAuthority = () => undefined) {
+async function getWorkloadAuth(http, cred) {
     const k = cacheKey(cred.apiUrl, cred.apiKey, cred.privateKeyPem);
     let entry = _cache.get(k);
     if (!entry) {
@@ -316,7 +321,7 @@ async function getWorkloadAuth(http, cred, onAuthority = () => undefined) {
     if (entry.inflight)
         return entry.inflight;
     const current = entry;
-    current.inflight = acquire(http, cred, current, onAuthority).finally(() => {
+    current.inflight = acquire(http, cred, current).finally(() => {
         current.inflight = null;
     });
     return current.inflight;

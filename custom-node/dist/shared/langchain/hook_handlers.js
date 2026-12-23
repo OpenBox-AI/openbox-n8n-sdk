@@ -12,6 +12,7 @@ exports.handleWrapModelCall = handleWrapModelCall;
 exports.handleWrapMemoryOp = handleWrapMemoryOp;
 const hooks_1 = require("./hooks");
 const error_info_1 = require("./error-info");
+const event_sequence_1 = require("./event-sequence");
 const hitl_1 = require("./hitl");
 const span_processor_1 = require("./span_processor");
 const openbox_client_1 = require("../openbox-client");
@@ -97,11 +98,27 @@ async function handleBeforeAgent(mw, state, threadId = 'n8n') {
 // handle_after_agent → WorkflowCompleted
 // ═══════════════════════════════════════════════════════════════════
 async function handleAfterAgent(mw, turn, state, failedWith) {
+    try {
+        return await closeRun(mw, turn, state, failedWith);
+    }
+    finally {
+        // The run is over however it ended — chain-end deselected, a failed close
+        // event, or a normal close — so its per-run state goes: the sequencer
+        // (otherwise only released while building WorkflowCompleted/WorkflowFailed)
+        // and any lingering activity registrations. Mirrors Python SDK's
+        // span_processor.unregister_workflow(workflow_id).
+        (0, event_sequence_1.releaseSequencer)(turn.runId);
+        (0, span_processor_1.unregisterWorkflow)(turn.workflowId);
+    }
+}
+async function closeRun(mw, turn, state, failedWith) {
+    // No close event, so the session stays open and nothing needs to wait.
     if (!mw._config.sendChainEndEvent)
         return null;
-    // OpenRouter provenance still being collected belongs to this session:
-    // Core drops spans that arrive after it closes.
-    await (0, span_processor_1.drainRoutingAttestations)();
+    // This run's OpenRouter provenance still being collected belongs to its
+    // session: Core drops spans that arrive after it closes. Only this run's
+    // lookups are waited on; a run with no OpenRouter call returns at once.
+    await (0, span_processor_1.drainRoutingAttestations)(turn.runId);
     const messages = state.messages ?? [];
     let lastContent = null;
     if (messages.length > 0) {
@@ -123,9 +140,6 @@ async function handleAfterAgent(mw, turn, state, failedWith) {
         status: failedWith ? 'failed' : 'completed',
         ...(failedWith ? { error: (0, error_info_1.toErrorInfo)(failedWith) } : {}),
     }));
-    // Clean up any lingering activity registrations for this workflow.
-    // Mirrors Python SDK's span_processor.unregister_workflow(workflow_id).
-    (0, span_processor_1.unregisterWorkflow)(turn.workflowId);
     return verdict;
 }
 // ═══════════════════════════════════════════════════════════════════
@@ -188,7 +202,7 @@ async function handleWrapModelCall(mw, turn, messages, handler) {
         event_type: 'ActivityStarted',
         activity_id: activityId,
         activity_type: 'llm_call',
-    }, mw._client.executeFunctions, turn.workflowId, { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 });
+    }, mw._client.executeFunctions, turn.workflowId, (0, hooks_1.activityOptions)(mw));
     // Call the model — https.request patch fires automatically
     let modelResponse;
     let llmWasApproved = false;
@@ -259,7 +273,10 @@ async function handleWrapModelCall(mw, turn, messages, handler) {
             output_tokens: meta.output_tokens,
             total_tokens: meta.total_tokens,
             has_tool_calls: meta.has_tool_calls,
-            completion: meta.completion,
+            // The model's answer goes in `activity_output`, the key Core binds (it
+            // has no `completion` field), so output guardrails and policies on
+            // llm_call see it. Same shape as the Python SDK's LLMCompleted result.
+            activity_output: (0, types_1.safeSerialize)(meta),
         }));
         if (resp != null) {
             const endResult = (0, verdict_1.enforceVerdict)(resp, 'llm_end');
@@ -291,7 +308,7 @@ async function handleWrapMemoryOp(mw, turn, opType, fn) {
         event_type: 'ActivityStarted',
         activity_id: activityId,
         activity_type: opType,
-    }, mw._client.executeFunctions, turn.workflowId, { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 });
+    }, mw._client.executeFunctions, turn.workflowId, (0, hooks_1.activityOptions)(mw));
     // Capture result so ActivityCompleted can include activity_output.
     // The Python SDK (activity_interceptor._send_activity_event) uses the same
     // activity_id for both ActivityStarted and ActivityCompleted. Core matches
