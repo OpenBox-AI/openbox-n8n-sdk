@@ -20,6 +20,7 @@ import {
   Turn,
 } from './hooks';
 import { toErrorInfo } from './error-info';
+import { releaseSequencer } from './event-sequence';
 import { pollApprovalOrHalt } from './hitl';
 import {
   addIgnoredPrefix,
@@ -143,6 +144,26 @@ export async function handleAfterAgent(
   state: AgentState,
   failedWith?: Error,
 ): Promise<GovernanceVerdictResponse | null> {
+  try {
+    return await closeRun(mw, turn, state, failedWith);
+  } finally {
+    // The run is over however it ended — chain-end deselected, a failed close
+    // event, or a normal close — so its per-run state goes: the sequencer
+    // (otherwise only released while building WorkflowCompleted/WorkflowFailed)
+    // and any lingering activity registrations. Mirrors Python SDK's
+    // span_processor.unregister_workflow(workflow_id).
+    releaseSequencer(turn.runId);
+    unregisterWorkflow(turn.workflowId);
+  }
+}
+
+async function closeRun(
+  mw: OpenBoxLangChainMiddleware,
+  turn: Turn,
+  state: AgentState,
+  failedWith?: Error,
+): Promise<GovernanceVerdictResponse | null> {
+  // No close event, so the session stays open and nothing needs to wait.
   if (!mw._config.sendChainEndEvent) return null;
 
   // This run's OpenRouter provenance still being collected belongs to its
@@ -174,10 +195,6 @@ export async function handleAfterAgent(
     status: failedWith ? 'failed' : 'completed',
     ...(failedWith ? { error: toErrorInfo(failedWith) } : {}),
   }));
-
-  // Clean up any lingering activity registrations for this workflow.
-  // Mirrors Python SDK's span_processor.unregister_workflow(workflow_id).
-  unregisterWorkflow(turn.workflowId);
   return verdict;
 }
 

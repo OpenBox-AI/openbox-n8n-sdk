@@ -156,6 +156,11 @@ export function releaseSequencer(runId: string): void {
   _sequencers.delete(runId);
 }
 
+/** Whether a run's ordering state is still held (diagnostics and tests). */
+export function hasSequencer(runId: string): boolean {
+  return _sequencers.has(runId);
+}
+
 /** Test hook: forget every run. */
 export function resetSequencers(): void {
   _sequencers.clear();

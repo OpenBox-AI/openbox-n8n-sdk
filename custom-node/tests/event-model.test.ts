@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mergeConfig } from '../shared/langchain/config';
 import { handleAfterAgent, handleBeforeAgent, handleWrapModelCall } from '../shared/langchain/hook_handlers';
 import { handleWrapToolCall } from '../shared/langchain/tool_hook';
-import { isMonotonic } from '../shared/langchain/event-sequence';
+import { hasSequencer, isMonotonic } from '../shared/langchain/event-sequence';
 
 function makeMiddleware() {
   return {
@@ -76,6 +76,26 @@ describe('event model', () => {
     // Core has no `completion` field; the answer is not sent twice.
     expect(completed).not.toHaveProperty('completion');
     expect(completed).toMatchObject({ llm_model: 'gpt-4o-mini', total_tokens: 14, status: 'completed' });
+  });
+
+  it("releases the run's sequencer when chain-end is deselected", async () => {
+    const mw = makeMiddleware();
+    mw._config.sendChainEndEvent = false;
+    const turn = await handleBeforeAgent(mw as never, { messages: [['human', 'hi']] }, 'thread-noend');
+    await handleWrapModelCall(mw as never, turn, [['human', 'hi']], async () => ({ content: 'hello' }));
+    expect(hasSequencer(turn.runId)).toBe(true);
+
+    await expect(handleAfterAgent(mw as never, turn, { messages: [] })).resolves.toBeNull();
+    expect(sent(mw).map((e) => e.event_type)).not.toContain('WorkflowCompleted');
+    expect(hasSequencer(turn.runId)).toBe(false);
+  });
+
+  it("releases the run's sequencer even when the close event fails", async () => {
+    const mw = makeMiddleware();
+    const turn = await handleBeforeAgent(mw as never, { messages: [['human', 'hi']] }, 'thread-fail');
+    mw._client.evaluateEvent.mockRejectedValueOnce(new Error('Core rejected the close'));
+    await expect(handleAfterAgent(mw as never, turn, { messages: [] })).rejects.toThrow(/rejected the close/);
+    expect(hasSequencer(turn.runId)).toBe(false);
   });
 
   it('closes a failed run with WorkflowFailed and the error', async () => {
