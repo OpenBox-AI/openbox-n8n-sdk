@@ -638,12 +638,16 @@ function patchFetch(): void {
 // so a verdict on the span is recorded, never enforced.
 //
 // A run's close waits only for its own lookups, so it lands inside the session
-// before WorkflowCompleted (Core drops spans that arrive after it). Each lookup
-// gives up on OpenRouter's record after ROUTING_LOOKUP_BUDGET_MS and reports
-// what the response itself carried instead, so the wait stays short.
+// before WorkflowCompleted (Core drops spans that arrive after it). A run that
+// made no OpenRouter call, or did not opt in, never waits. Each lookup gives up
+// on OpenRouter's record after ROUTING_LOOKUP_BUDGET_MS and reports what the
+// response itself carried instead (no region or fallback attempts). OpenRouter
+// publishes the record seconds after the response — measured at ~12 s — so a
+// much shorter budget would almost never carry the region, which is what
+// provenance is for.
 
 /** How long a lookup waits for OpenRouter's generation record before using the response. */
-export const ROUTING_LOOKUP_BUDGET_MS = 3_000;
+export const ROUTING_LOOKUP_BUDGET_MS = 10_000;
 /** Cap on how long a run's close waits for its own provenance (lookup + sending the span). */
 export const ROUTING_DRAIN_CAP_MS = ROUTING_LOOKUP_BUDGET_MS + 2_000;
 

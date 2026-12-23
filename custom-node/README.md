@@ -209,10 +209,12 @@ When on, for every OpenRouter call made inside a governed activity the node read
 OpenRouter's record of who actually served it (provider, region, model, tokens,
 cost, fallback attempts) and sends it to OpenBox as an `llm_provenance` span on
 that activity. The record is read after the call returns, with the caller's own
-OpenRouter key. OpenRouter often publishes it seconds later, so after 3 s the node
-reports what the model response itself carried (provider, model, tokens, cost)
-instead. A run waits only for its own provenance before it closes (at most 5 s);
-a run that made no OpenRouter call does not wait.
+OpenRouter key. OpenRouter publishes it some seconds after the response (around
+12 s in our measurements), so after 10 s the node reports what the model response
+itself carried (provider, model, tokens, cost — but no region or fallback
+attempts) instead. A run waits only for its own provenance before it closes, at
+most 12 s; a run that made no OpenRouter call, or with provenance off, does not
+wait.
 
 The span is **observation only**: it describes a call that has already been
 served, so a policy verdict on it is recorded on the dashboard but never stops

@@ -538,7 +538,7 @@ class OpenBoxAgent {
                         name: 'openRouterProvenance',
                         type: 'boolean',
                         default: false,
-                        description: 'Whether to record which provider, region and model actually served each OpenRouter call, and its cost, as an observation-only span. Adds a short wait (at most a few seconds) before the run closes.',
+                        description: 'Whether to record which provider, region and model actually served each OpenRouter call, and its cost, as an observation-only span. A run that used OpenRouter waits up to 12 seconds for that record before it closes.',
                     },
                     {
                         displayName: 'Tools to Exclude From Governance',
