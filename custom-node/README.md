@@ -86,7 +86,7 @@ are chosen so the node is useful without configuration.
 | Option | Default | Description |
 |---|---|---|
 | **Governance Events to Send** | all six | Which lifecycle events are evaluated: workflow started/completed, LLM started/completed, tool started/completed. |
-| **On API Error** | Fail Open | Whether an unreachable OpenBox API lets the workflow continue ungoverned, or stops it. |
+| **On API Error** | Fail Open | Whether an unreachable OpenBox API (after up to 3 attempts) lets the workflow continue ungoverned, or stops it. A refusal from Core always stops it — see [below](#if-the-api-is-unreachable-spans-are-lost-silently). |
 | **Governance Request Timeout (Seconds)** | `30` | HTTP timeout for calls to the OpenBox Core API. |
 | **Tools to Exclude From Governance** | *(none)* | Comma-separated tool names whose calls are never governed. |
 | **Human-in-the-Loop Approval Enabled** | `true` | Whether the node pauses for approval when a policy demands it. |
@@ -234,6 +234,24 @@ Send** or turn off the instrumentation you do not need.
 **On API Error** defaults to *Fail Open*: the workflow continues ungoverned and
 the spans for that run are simply never recorded, with no failure surfaced in
 the workflow. Choose *Fail Closed* if a missing audit trail should stop the run.
+
+What counts as "unreachable" is narrow, and every fail-open is logged at ERROR in
+n8n's log:
+
+- **Outages** — a timeout, a network error or a 5xx — are retried first: an
+  evaluation is sent at most 3 times (200 ms, then 400 ms apart), within the
+  **Governance Request Timeout**. Every attempt carries the same
+  `Idempotency-Key` and `X-Request-ID`, so Core evaluates and meters it once.
+  Only then does **On API Error** decide. Approval polls are not retried this
+  way; a failed poll is simply polled again.
+- **A refusal from Core always stops the run**, whatever **On API Error** says,
+  and is never retried: HTTP 401/403 (the credential), HTTP 402 (e.g. a plan
+  limit), or any answer with `refusal: true`. Core's message, refusal reason
+  and upgrade link are in the error.
+- **An answer with no usable verdict stops the run** too: a 2xx evaluation
+  answer that is not a known verdict (`{}`, a page that is not JSON, an
+  unknown name) would otherwise read as an allow.
+- Another 4xx (a request Core could not accept) follows **On API Error**.
 
 ### Approval can only gate work that has not happened yet
 

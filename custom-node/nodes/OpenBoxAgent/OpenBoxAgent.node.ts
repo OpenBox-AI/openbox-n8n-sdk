@@ -37,7 +37,13 @@ import {
 } from 'n8n-workflow';
 
 import { testOpenBoxCredential } from '../../shared/credential-test';
-import { findGovernanceAuthError, isWorkloadIdentityFailure } from '../../shared/openbox-client';
+import {
+  GovernanceAuthError,
+  GovernanceContractError,
+  GovernanceRefusalError,
+  findGovernanceHardError,
+  isWorkloadIdentityFailure,
+} from '../../shared/openbox-client';
 import {
   DatabaseDriverName,
   GovernanceBlockedError,
@@ -571,7 +577,7 @@ export class OpenBoxAgent implements INodeType {
             ],
             default: 'fail_open',
             description:
-              'What to do when OpenBox Core is unreachable or returns an error. Auth/signing failures (invalid API key) always stop the workflow regardless of this setting.',
+              'What to do when OpenBox Core is unreachable or returns an error, after up to 3 attempts. A refusal from Core (invalid credential, plan limit), a missing verdict or a workload identity failure always stops the workflow regardless of this setting.',
           },
           {
             displayName: 'OpenRouter Provenance',
@@ -1075,23 +1081,43 @@ function mapGovernanceError(
   itemIndex: number,
 ): void {
   // Found even when an LLM or tool client wrapped it (e.g. "Connection error.").
-  const authError = findGovernanceAuthError(err);
-  if (authError) {
-    if (isWorkloadIdentityFailure(authError)) {
+  const hardError = findGovernanceHardError(err);
+  if (hardError instanceof GovernanceRefusalError) {
+    throw new NodeOperationError(
+      ctx.getNode(),
+      'OpenBox Core refused the request — the workflow was stopped',
+      { itemIndex, description: hardError.message },
+    );
+  }
+  if (hardError instanceof GovernanceContractError) {
+    throw new NodeOperationError(
+      ctx.getNode(),
+      'OpenBox Core returned no usable verdict — the workflow was stopped rather than run ungoverned',
+      { itemIndex, description: hardError.message },
+    );
+  }
+  if (hardError instanceof GovernanceAuthError) {
+    if (isWorkloadIdentityFailure(hardError)) {
       throw new NodeOperationError(
         ctx.getNode(),
         'OpenBox workload identity failed — the workflow was stopped rather than run ungoverned',
         {
           itemIndex,
-          description: `${authError.message} Check that OpenBox Core and the agent's identity provider are reachable, and the Workload Private Key.`,
+          description: `${hardError.message} Check that OpenBox Core and the agent's identity provider are reachable, and the Workload Private Key.`,
         },
       );
     }
     throw new NodeOperationError(
       ctx.getNode(),
       'OpenBox credential rejected (401/403) — check the API key and the Workload Private Key (or Agent DID and Agent Private Key).',
-      { itemIndex, description: authError.message },
+      { itemIndex, description: hardError.message },
     );
+  }
+  if (hardError) {
+    throw new NodeOperationError(ctx.getNode(), 'OpenBox governance stopped the workflow', {
+      itemIndex,
+      description: hardError.message,
+    });
   }
   if (err instanceof GovernanceHaltError) {
     // err.message is one of: "Activity rejected: ...", "Approval expired for

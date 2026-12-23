@@ -1,8 +1,8 @@
-import { generateKeyPairSync, verify } from 'crypto';
+﻿import { generateKeyPairSync, verify } from 'crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  findGovernanceAuthError,
+  findGovernanceHardError,
   isWorkloadIdentityFailure,
   openboxRequest,
   GovernanceAuthError,
@@ -317,14 +317,14 @@ describe('openboxRequest with a workload key', () => {
       .rejects.toBeInstanceOf(GovernanceAuthError);
   });
 
-  it('a wrapped workload failure is still found as a GovernanceAuthError', async () => {
+  it('a wrapped workload failure is still found as a hard governance error', async () => {
     const { ctx } = fakeContext({ bootstrapStatus: 503 });
     const err = await openboxRequest(ctx, { method: 'POST', path: '/api/v1/governance/evaluate', body: {} })
       .catch((e: unknown) => e);
     // As openai-node's APIConnectionError wraps what the patched fetch threw.
     const wrapped = Object.assign(new Error('Connection error.'), { cause: err });
-    expect(findGovernanceAuthError(wrapped)).toBe(err);
-    expect(findGovernanceAuthError(new Error('unrelated'))).toBeNull();
+    expect(findGovernanceHardError(wrapped)).toBe(err);
+    expect(findGovernanceHardError(new Error('unrelated'))).toBeNull();
   });
 });
 

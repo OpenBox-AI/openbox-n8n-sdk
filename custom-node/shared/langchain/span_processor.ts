@@ -32,7 +32,7 @@ const _timersMod = 'timers';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { setTimeout: _st } = require(_timersMod) as typeof import('timers');
 
-import { openboxRequest, GovernanceAuthError, SoftGovernanceError } from '../openbox-client';
+import { openboxRequest, GovernanceHardError, SoftGovernanceError } from '../openbox-client';
 import { shouldIgnore } from '../ignored-urls';
 import {
   extractRequestedModel,
@@ -311,14 +311,20 @@ async function evaluateHookSpan(
     }
   } catch (err) {
     if (err instanceof GovernanceBlockedError || err instanceof GovernanceHaltError) throw err;
-    // Auth/signing failures always hard-fail, regardless of onApiError.
-    if (err instanceof GovernanceAuthError) throw err;
+    // A refusal, an auth/signing failure, a missing verdict or a workload
+    // identity failure always blocks, regardless of onApiError.
+    if (err instanceof GovernanceHardError) throw err;
     // Other soft failures (network/API) respect the configured policy —
     // default fail_open so governance errors don't crash the model call.
-    if (err instanceof SoftGovernanceError && entry.onApiError === 'fail_closed') throw err;
-    if (!(err instanceof SoftGovernanceError)) {
-      entry.logger.warn('span evaluate failed', err);
+    if (err instanceof SoftGovernanceError) {
+      if (entry.onApiError === 'fail_closed') throw err;
+      // A fail-open is never silent.
+      entry.executeFunctions.logger?.error(
+        `OpenBox governance unavailable — ${String(spanData.hook_type ?? 'hook')} span allowed without policy evaluation (fail_open): ${err.message}`,
+      );
+      return;
     }
+    entry.logger.warn('span evaluate failed', err);
   }
 }
 
