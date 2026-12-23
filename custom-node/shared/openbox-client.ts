@@ -13,7 +13,7 @@ import {
   OpenBoxCredentials,
   normalizeOpenBoxCredentials,
 } from '../credentials/OpenBoxApi.credentials';
-import { addIgnoredPrefix } from './ignored-urls';
+import { runInternal } from './ignored-urls';
 import { buildSignedHeaders, serializeBody } from './signing';
 import {
   WORKLOAD_TOKEN_HEADER,
@@ -125,7 +125,6 @@ export async function openboxRequest<T = unknown>(
           privateKeyPem: credentials.workloadPrivateKey,
           coreHeaders: buildSignedHeaders('GET', '/api/v3/auth/bootstrap', Buffer.alloc(0), credentials.apiKey),
         },
-        (document) => addIgnoredPrefix(document.issuer),
       );
       if (auth) {
         workloadToken = auth.token;
@@ -175,7 +174,8 @@ export async function openboxRequest<T = unknown>(
   };
 
   try {
-    const raw = await ctx.helpers.httpRequest(requestOptions);
+    // The SDK's own traffic: never captured as a hook span, whatever the URL.
+    const raw = await runInternal(() => ctx.helpers.httpRequest(requestOptions));
     if (typeof raw === 'string') return JSON.parse(raw) as T;
     if (Buffer.isBuffer(raw)) return JSON.parse(raw.toString('utf-8')) as T;
     return raw as T;

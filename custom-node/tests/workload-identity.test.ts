@@ -10,7 +10,7 @@ import {
 } from '../shared/openbox-client';
 import { GovernanceClient } from '../shared/langchain/client';
 import { SDK_IDENTITY } from '../shared/signing';
-import { shouldIgnore } from '../shared/ignored-urls';
+import { isInternalRequest, shouldIgnore } from '../shared/ignored-urls';
 import {
   CLIENT_ASSERTION_TYPE,
   WorkloadHttp,
@@ -138,13 +138,12 @@ describe('client assertion', () => {
 describe('getWorkloadAuth', () => {
   it('bootstraps, exchanges a token, and caches it', async () => {
     const { calls, http } = fakeAuthority();
-    const authorities: string[] = [];
-    const first = await getWorkloadAuth(http, CRED, (doc) => authorities.push(doc.issuer));
+    const first = await getWorkloadAuth(http, CRED);
     const second = await getWorkloadAuth(http, CRED);
     expect(first?.token).toBe('token-2');
     expect(second?.token).toBe('token-2');
     expect(calls).toHaveLength(2);
-    expect(authorities).toEqual([ISSUER]);
+    expect(shouldIgnore(BOOTSTRAP.token_endpoint)).toBe(true);
 
     const form = new URLSearchParams(calls[1].body);
     expect(form.get('grant_type')).toBe('client_credentials');
@@ -174,6 +173,40 @@ describe('getWorkloadAuth', () => {
     const second = await getWorkloadAuth(http, CRED);
     expect(second?.token).not.toBe(first?.token);
     expect(calls.map((c) => c.method)).toEqual(['GET', 'POST', 'GET', 'POST']);
+  });
+
+  // The credential test fills the same cache; a later refresh inside an
+  // activity must still be invisible to the HTTP instrumentation.
+  it('ignores the issuer and runs as internal traffic on every exchange, refresh included', async () => {
+    const issuer = 'https://auth-refresh.openbox.example/realms/agents';
+    const doc = { ...BOOTSTRAP, issuer, token_endpoint: `${issuer}/protocol/openid-connect/token` };
+    const seen: Array<{ url: string; internal: boolean; unrelatedIgnored: boolean }> = [];
+    let n = 0;
+    const http: WorkloadHttp = async (request) => {
+      seen.push({ url: request.url, internal: isInternalRequest(), unrelatedIgnored: shouldIgnore('https://tool.example/x') });
+      if (request.url.endsWith('/api/v3/auth/bootstrap')) return { status: 200, body: JSON.stringify(doc) };
+      n += 1;
+      return { status: 200, body: JSON.stringify({ access_token: `t-${n}`, token_type: 'Bearer', expires_in: 300 }) };
+    };
+    const cred = { ...CRED, apiKey: 'obx_live_refresh' };
+    expect(shouldIgnore(doc.token_endpoint)).toBe(false);
+
+    // As credential-test.ts does it.
+    await getWorkloadAuth(http, cred);
+    expect(shouldIgnore(doc.token_endpoint)).toBe(true);
+
+    // Past the refresh point: the cached document is reused, only the token renews.
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000);
+    try {
+      expect((await getWorkloadAuth(http, cred))?.token).toBe('t-2');
+    } finally {
+      clock.mockRestore();
+    }
+    expect(seen.map((s) => s.url)).toEqual([`${API_URL}/api/v3/auth/bootstrap`, doc.token_endpoint, doc.token_endpoint]);
+    expect(seen.every((s) => s.internal && s.unrelatedIgnored)).toBe(true);
+    expect(isInternalRequest()).toBe(false);
+    expect(shouldIgnore('https://tool.example/x')).toBe(false);
   });
 
   it('fails before any request when the key is invalid', async () => {

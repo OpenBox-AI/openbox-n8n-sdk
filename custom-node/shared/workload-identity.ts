@@ -21,6 +21,8 @@
 
 import { createPrivateKey, randomBytes, sign as cryptoSign, KeyObject } from 'crypto';
 
+import { addIgnoredPrefix, runInternal } from './ignored-urls';
+
 export const AUTH_BOOTSTRAP_PATH_V3 = '/api/v3/auth/bootstrap';
 export const WORKLOAD_TOKEN_HEADER = 'X-OpenBox-Workload-Token';
 export const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
@@ -322,7 +324,6 @@ async function acquire(
   http: WorkloadHttp,
   cred: WorkloadCredential,
   entry: CacheEntry,
-  onAuthority: (document: WorkloadBootstrapDocument) => void,
 ): Promise<WorkloadAuth | null> {
   // Fail locally before any authority metadata is requested.
   const key = loadWorkloadPrivateKey(cred.privateKeyPem);
@@ -331,11 +332,11 @@ async function acquire(
   if (document == null) {
     let response: WorkloadHttpResponse;
     try {
-      response = await http({
+      response = await runInternal(() => http({
         method: 'GET',
         url: `${cred.apiUrl}${AUTH_BOOTSTRAP_PATH_V3}`,
         headers: { ...cred.coreHeaders, Accept: 'application/json' },
-      });
+      }));
     } catch (err) {
       throw new WorkloadIdentityError(
         'network',
@@ -347,10 +348,13 @@ async function acquire(
       entry.unavailableUntil = Date.now() + UNAVAILABLE_RETRY_MS;
       return null;
     }
-    // Before the token exchange: the Keycloak call must never be captured as
-    // a hook span of whatever activity happens to be running.
-    onAuthority(document);
   }
+
+  // Before every token exchange — first or refresh, whoever filled the cache
+  // (the credential test included): the issuer is never captured as a hook
+  // span of whatever activity happens to be running. The exchange itself also
+  // runs as internal traffic, so this holds even for a URL we never saw.
+  addIgnoredPrefix(document.issuer);
 
   const body = new URLSearchParams([
     ['grant_type', 'client_credentials'],
@@ -359,14 +363,15 @@ async function acquire(
     ['client_assertion', buildClientAssertion(key, document)],
   ]).toString();
   const startedAt = Date.now();
+  const tokenEndpoint = document.tokenEndpoint;
   let response: WorkloadHttpResponse;
   try {
-    response = await http({
+    response = await runInternal(() => http({
       method: 'POST',
-      url: document.tokenEndpoint,
+      url: tokenEndpoint,
       headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
-    });
+    }));
   } catch (err) {
     throw new WorkloadIdentityError(
       'network',
@@ -386,12 +391,12 @@ async function acquire(
 /**
  * The workload token for this credential, acquiring or renewing it when
  * needed. `null` when Core has no v3 authority for the agent (legacy path).
- * Concurrent callers share one acquisition.
+ * Concurrent callers share one acquisition. The bootstrap and the token
+ * exchange are never captured by the HTTP instrumentation.
  */
 export async function getWorkloadAuth(
   http: WorkloadHttp,
   cred: WorkloadCredential,
-  onAuthority: (document: WorkloadBootstrapDocument) => void = () => undefined,
 ): Promise<WorkloadAuth | null> {
   const k = cacheKey(cred.apiUrl, cred.apiKey, cred.privateKeyPem);
   let entry = _cache.get(k);
@@ -406,7 +411,7 @@ export async function getWorkloadAuth(
   if (entry.inflight) return entry.inflight;
 
   const current = entry;
-  current.inflight = acquire(http, cred, current, onAuthority).finally(() => {
+  current.inflight = acquire(http, cred, current).finally(() => {
     current.inflight = null;
   });
   return current.inflight;
