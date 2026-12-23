@@ -165,8 +165,12 @@ For agents with a workload identity, paste the agent's workload private key
 
 Tokens are cached for at most five minutes and shared across executions. If Core
 rejects one (401/403), it is discarded and the run fails closed, whatever **On API
-Error** says; the next request fetches a new one. If Core has no workload identity
-for the agent, the node keeps using the v1 API. Only Node's built-in `crypto` is
+Error** says; the next request fetches a new one. A workload identity that cannot
+be obtained — the bootstrap or the identity provider is down, slow or rejects the
+key — also fails the run closed, whatever **On API Error** says, and is logged at
+ERROR: without a workload token nothing can be governed, so the run is stopped
+rather than left ungoverned. If Core has no workload identity for the agent (the
+bootstrap answers 404), the node keeps using the v1 API. Only Node's built-in `crypto` is
 used, so the package still has no runtime dependencies.
 
 ### Advanced: Agent DID signing

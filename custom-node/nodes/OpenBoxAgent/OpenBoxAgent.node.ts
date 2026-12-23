@@ -37,7 +37,7 @@ import {
 } from 'n8n-workflow';
 
 import { testOpenBoxCredential } from '../../shared/credential-test';
-import { GovernanceAuthError } from '../../shared/openbox-client';
+import { findGovernanceAuthError, isWorkloadIdentityFailure } from '../../shared/openbox-client';
 import {
   DatabaseDriverName,
   GovernanceBlockedError,
@@ -1061,11 +1061,23 @@ function mapGovernanceError(
   ctx: IExecuteFunctions,
   itemIndex: number,
 ): void {
-  if (err instanceof GovernanceAuthError) {
+  // Found even when an LLM or tool client wrapped it (e.g. "Connection error.").
+  const authError = findGovernanceAuthError(err);
+  if (authError) {
+    if (isWorkloadIdentityFailure(authError)) {
+      throw new NodeOperationError(
+        ctx.getNode(),
+        'OpenBox workload identity failed — the workflow was stopped rather than run ungoverned',
+        {
+          itemIndex,
+          description: `${authError.message} Check that OpenBox Core and the agent's identity provider are reachable, and the Workload Private Key.`,
+        },
+      );
+    }
     throw new NodeOperationError(
       ctx.getNode(),
       'OpenBox credential rejected (401/403) — check the API key and the Workload Private Key (or Agent DID and Agent Private Key).',
-      { itemIndex, description: err.message },
+      { itemIndex, description: authError.message },
     );
   }
   if (err instanceof GovernanceHaltError) {

@@ -62,12 +62,12 @@ export function workloadHttpFor(
 }
 
 /**
- * Map a workload-identity failure onto the client's error contract: network
- * trouble follows onApiError like any outage; a rejected or misconfigured
- * identity always fails closed.
+ * Map a workload-identity failure onto the client's error contract. Every
+ * kind fails closed, whatever onApiError says: without a workload token the
+ * request cannot be governed, and a Keycloak or bootstrap outage must never
+ * silently degrade to "run ungoverned" (as in both base SDKs).
  */
-export function toGovernanceError(err: WorkloadIdentityError): Error {
-  if (err.kind === 'network') return new SoftGovernanceError(err.message, err);
+export function toGovernanceError(err: WorkloadIdentityError): GovernanceAuthError {
   return new GovernanceAuthError(err.message, err.statusCode ?? 0, err);
 }
 
@@ -132,7 +132,13 @@ export async function openboxRequest<T = unknown>(
         path = V3_PATHS[options.path];
       }
     } catch (err) {
-      if (err instanceof WorkloadIdentityError) throw toGovernanceError(err);
+      if (err instanceof WorkloadIdentityError) {
+        ctx.logger?.error(
+          `OpenBox workload identity failed (${err.kind}); the governance request was refused: ${err.message}`,
+          { kind: err.kind, statusCode: err.statusCode, path: options.path },
+        );
+        throw toGovernanceError(err);
+      }
       throw err;
     }
   }
@@ -238,7 +244,8 @@ export class SoftGovernanceError extends Error {
 }
 
 /**
- * A 401/403 from Core. Always a hard failure — never caught as fail-open,
+ * A 401/403 from Core, or any workload identity failure (`cause` is then the
+ * WorkloadIdentityError). Always a hard failure — never caught as fail-open,
  * regardless of the configured onApiError policy.
  */
 export class GovernanceAuthError extends Error {
@@ -250,4 +257,24 @@ export class GovernanceAuthError extends Error {
     this.statusCode = statusCode;
     this.cause = cause;
   }
+}
+
+/** True when the auth failure came from the workload identity, not from Core rejecting a request. */
+export function isWorkloadIdentityFailure(err: GovernanceAuthError): boolean {
+  return err.cause instanceof WorkloadIdentityError;
+}
+
+/**
+ * The GovernanceAuthError behind `err`, also when an LLM or tool client
+ * wrapped it (e.g. openai's "Connection error." keeps it as `cause`).
+ */
+export function findGovernanceAuthError(err: unknown): GovernanceAuthError | null {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current != null && typeof current === 'object' && !seen.has(current)) {
+    if (current instanceof GovernanceAuthError) return current;
+    seen.add(current);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
 }

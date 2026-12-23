@@ -1,7 +1,14 @@
 import { generateKeyPairSync, verify } from 'crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { openboxRequest, GovernanceAuthError, SoftGovernanceError } from '../shared/openbox-client';
+import {
+  findGovernanceAuthError,
+  isWorkloadIdentityFailure,
+  openboxRequest,
+  GovernanceAuthError,
+  SoftGovernanceError,
+} from '../shared/openbox-client';
+import { GovernanceClient } from '../shared/langchain/client';
 import { SDK_IDENTITY } from '../shared/signing';
 import { shouldIgnore } from '../shared/ignored-urls';
 import {
@@ -177,17 +184,31 @@ describe('getWorkloadAuth', () => {
 });
 
 /** An n8n execute context whose httpRequest plays Core + Keycloak. */
-function fakeContext(opts: { coreStatus?: number; bootstrapStatus?: number; credentials?: Record<string, unknown> } = {}) {
+function fakeContext(opts: {
+  coreStatus?: number;
+  bootstrapStatus?: number;
+  bootstrapThrows?: boolean;
+  tokenStatus?: number;
+  tokenThrows?: boolean;
+  credentials?: Record<string, unknown>;
+} = {}) {
   const requests: Array<Record<string, unknown>> = [];
+  const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
   const httpRequest = vi.fn(async (options: Record<string, unknown>) => {
     requests.push(options);
     const url = String(options.url);
     if (url.endsWith('/api/v3/auth/bootstrap')) {
+      if (opts.bootstrapThrows) throw new Error('connect ECONNREFUSED');
       const status = opts.bootstrapStatus ?? 200;
       return { statusCode: status, body: status === 200 ? JSON.stringify(BOOTSTRAP) : '{}' };
     }
     if (url === BOOTSTRAP.token_endpoint) {
-      return { statusCode: 200, body: JSON.stringify({ access_token: 'wl-token', token_type: 'Bearer', expires_in: 300 }) };
+      if (opts.tokenThrows) throw new Error('timeout of 35000ms exceeded');
+      const status = opts.tokenStatus ?? 200;
+      return {
+        statusCode: status,
+        body: status === 200 ? JSON.stringify({ access_token: 'wl-token', token_type: 'Bearer', expires_in: 300 }) : '',
+      };
     }
     const status = opts.coreStatus ?? 200;
     if (status >= 400) throw Object.assign(new Error(`HTTP ${status}`), { httpCode: String(status) });
@@ -197,9 +218,10 @@ function fakeContext(opts: { coreStatus?: number; bootstrapStatus?: number; cred
     getCredentials: async () => ({ openboxUrl: API_URL, apiKey: 'obx_live_test', workloadPrivateKey: PEM, ...opts.credentials }),
     getNode: () => ({ name: 'OpenBox Agent' }),
     helpers: { httpRequest },
+    logger,
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { ctx: ctx as any, requests };
+  return { ctx: ctx as any, requests, logger };
 }
 
 describe('openboxRequest with a workload key', () => {
@@ -234,10 +256,42 @@ describe('openboxRequest with a workload key', () => {
     expect(requests.filter((r) => String(r.url).endsWith('/api/v3/auth/bootstrap'))).toHaveLength(2);
   });
 
-  it('reports an unreachable bootstrap as a soft (onApiError) failure', async () => {
+  // A workload identity outage must block, never degrade to "run ungoverned":
+  // every case is a GovernanceAuthError (never a SoftGovernanceError, which
+  // fail_open turns into "no verdict"), logged at ERROR, and Core is never called.
+  it.each([
+    ['a bootstrap 503', { bootstrapStatus: 503 }],
+    ['an unreachable bootstrap', { bootstrapThrows: true }],
+    ['a Keycloak 5xx', { tokenStatus: 502 }],
+    ['a Keycloak timeout', { tokenThrows: true }],
+  ] as const)('fails closed and logs at ERROR on %s, whatever onApiError says', async (_label, opts) => {
+    const { ctx, requests, logger } = fakeContext(opts);
+    const err = await openboxRequest(ctx, { method: 'POST', path: '/api/v1/governance/evaluate', body: {} })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GovernanceAuthError);
+    expect(err).not.toBeInstanceOf(SoftGovernanceError);
+    expect(isWorkloadIdentityFailure(err as GovernanceAuthError)).toBe(true);
+    expect((err as GovernanceAuthError).cause).toMatchObject({ kind: 'network' });
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(String(logger.error.mock.calls[0][0])).toMatch(/workload identity failed \(network\)/);
+    expect(requests.some((r) => String(r.url).includes('/governance/'))).toBe(false);
+
+    // The governance client's fail_open default does not swallow it.
+    const client = new GovernanceClient(ctx, 'trace-1');
+    await expect(client.evaluateEvent({ event_type: 'ToolStarted' } as never, 'fail_open'))
+      .rejects.toBeInstanceOf(GovernanceAuthError);
+    await expect(client.pollApproval('wf', 'run', 'act', undefined, 'fail_open'))
+      .rejects.toBeInstanceOf(GovernanceAuthError);
+  });
+
+  it('a wrapped workload failure is still found as a GovernanceAuthError', async () => {
     const { ctx } = fakeContext({ bootstrapStatus: 503 });
-    await expect(openboxRequest(ctx, { method: 'POST', path: '/api/v1/governance/evaluate', body: {} }))
-      .rejects.toBeInstanceOf(SoftGovernanceError);
+    const err = await openboxRequest(ctx, { method: 'POST', path: '/api/v1/governance/evaluate', body: {} })
+      .catch((e: unknown) => e);
+    // As openai-node's APIConnectionError wraps what the patched fetch threw.
+    const wrapped = Object.assign(new Error('Connection error.'), { cause: err });
+    expect(findGovernanceAuthError(wrapped)).toBe(err);
+    expect(findGovernanceAuthError(new Error('unrelated'))).toBeNull();
   });
 });
 
