@@ -50,6 +50,7 @@ import { rfc3339Now, hexId, stableSpanId, GovernanceVerdictResponse } from './ty
 import {
   GovernanceBlockedError,
   GovernanceHaltError,
+  approvalDecision,
   awaitedApprovalId,
   formatActivityRejectedMessage,
   isDecisionForAnotherApproval,
@@ -438,26 +439,13 @@ async function pollHookApproval(
       continue;
     }
 
-    if (response.expired) {
-      throw abortAndThrow(
-        activityId,
-        `Approval expired for activity ${activityType} (workflow_id=${entry.ctx.workflow_id}, run_id=${entry.ctx.run_id}, activity_id=${activityId})`,
-      );
-    }
+    // The hook-level (fetch/db span) twin of hitl.ts's pollApprovalOrHalt,
+    // with the same rules: a missing or unknown decision is still pending,
+    // and a decision wins over expiry.
+    const verdict = approvalDecision(response);
+    const final = verdict === 'allow' || verdict === 'block' || verdict === 'halt';
 
-    // No arm/verdict/action field at all means still pending (no human
-    // decision recorded yet) — not "allow". See hitl.ts's pollApprovalOrHalt
-    // for the full explanation; this is the hook-level (fetch/db span) twin
-    // of that same poll loop and had the identical bug.
-    const rawVerdict = response.arm ?? response.verdict ?? response.action;
-    if (typeof rawVerdict !== 'string' || rawVerdict.trim() === '') {
-      await sleep(hitl.pollIntervalMs);
-      continue;
-    }
-
-    const verdict = verdictFromString(rawVerdict);
-
-    if (verdict !== 'require_approval' && isDecisionForAnotherApproval(response, approvalId)) {
+    if (final && isDecisionForAnotherApproval(response, approvalId)) {
       throw abortAndThrow(
         activityId,
         `OpenBox returned the decision for approval ${String(response.approval_id ?? response.id)} instead of ${approvalId}`,
@@ -467,6 +455,12 @@ async function pollHookApproval(
     if (verdict === 'allow') return;
     if (verdict === 'block' || verdict === 'halt') {
       throw abortAndThrow(activityId, formatActivityRejectedMessage(response.reason));
+    }
+    if (response.expired) {
+      throw abortAndThrow(
+        activityId,
+        `Approval expired for activity ${activityType} (workflow_id=${entry.ctx.workflow_id}, run_id=${entry.ctx.run_id}, activity_id=${activityId})`,
+      );
     }
 
     await sleep(hitl.pollIntervalMs);
