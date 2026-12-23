@@ -574,6 +574,14 @@ export class OpenBoxAgent implements INodeType {
               'What to do when OpenBox Core is unreachable or returns an error. Auth/signing failures (invalid API key) always stop the workflow regardless of this setting.',
           },
           {
+            displayName: 'OpenRouter Provenance',
+            name: 'openRouterProvenance',
+            type: 'boolean',
+            default: false,
+            description:
+              'Whether to record which provider, region and model actually served each OpenRouter call, and its cost, as an observation-only span. Adds a short wait (at most a few seconds) before the run closes.',
+          },
+          {
             displayName: 'Tools to Exclude From Governance',
             name: 'skipToolTypes',
             type: 'string',
@@ -612,6 +620,7 @@ export class OpenBoxAgent implements INodeType {
       instrumentFileIo?: boolean;
       instrumentDatabases?: boolean;
       databaseDrivers?: DatabaseDriverName[];
+      openRouterProvenance?: boolean;
     };
     const events = new Set(
       governance.eventsToSend ?? ['chainStart', 'chainEnd', 'llmStart', 'llmEnd', 'toolStart', 'toolEnd'],
@@ -648,6 +657,10 @@ export class OpenBoxAgent implements INodeType {
       databases: (governance.instrumentDatabases ?? true)
         ? new Set(governance.databaseDrivers ?? ['pg', 'mysql2', 'mongodb', 'redis', 'ioredis'])
         : new Set(),
+      // Unset (option not added) falls back to OPENBOX_OPENROUTER_PROVENANCE.
+      ...(governance.openRouterProvenance !== undefined
+        ? { openRouterProvenance: governance.openRouterProvenance }
+        : {}),
     };
 
     // ── Build middleware FIRST ───────────────────────────────────────────────

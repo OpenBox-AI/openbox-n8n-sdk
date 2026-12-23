@@ -7,6 +7,7 @@
  */
 
 import type { OpenBoxLangChainMiddleware } from './middleware';
+import type { RegisterActivityOptions } from './span_processor';
 import { GovernanceVerdictResponse, LangChainGovernanceEvent, rfc3339Now, safeSerialize } from './types';
 import { GovernanceBlockedError } from './verdict';
 import { toErrorInfo } from './error-info';
@@ -30,6 +31,17 @@ export function turnFromError(err: unknown): Turn | undefined {
   if (err == null || typeof err !== 'object') return undefined;
   const turn = (err as Record<string, unknown>).__obTurn;
   return turn as Turn | undefined;
+}
+
+/** The span-processor options every governed activity is registered with. */
+export function activityOptions(mw: OpenBoxLangChainMiddleware): RegisterActivityOptions {
+  return {
+    hitl: mw._config.hitl,
+    onApiError: mw._config.onApiError,
+    logger: mw._config.logger,
+    requestTimeoutMs: mw._config.governanceTimeout * 1000,
+    openRouterProvenance: mw._config.openRouterProvenance,
+  };
 }
 
 export function baseEventFields(mw: OpenBoxLangChainMiddleware, turn: Turn): {

@@ -6,6 +6,7 @@
  */
 
 import {
+  activityOptions,
   applyPiiRedaction,
   baseEventFields,
   buildEvent,
@@ -144,9 +145,10 @@ export async function handleAfterAgent(
 ): Promise<GovernanceVerdictResponse | null> {
   if (!mw._config.sendChainEndEvent) return null;
 
-  // OpenRouter provenance still being collected belongs to this session:
-  // Core drops spans that arrive after it closes.
-  await drainRoutingAttestations();
+  // This run's OpenRouter provenance still being collected belongs to its
+  // session: Core drops spans that arrive after it closes. Only this run's
+  // lookups are waited on; a run with no OpenRouter call returns at once.
+  await drainRoutingAttestations(turn.runId);
 
   const messages = state.messages ?? [];
   let lastContent: unknown = null;
@@ -253,7 +255,7 @@ export async function handleWrapModelCall(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // Call the model — https.request patch fires automatically
@@ -372,7 +374,7 @@ export async function handleWrapMemoryOp<T>(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // Capture result so ActivityCompleted can include activity_output.

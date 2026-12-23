@@ -96,6 +96,7 @@ are chosen so the node is useful without configuration.
 | **Instrument Databases** | `true` | Capture database queries made during tool execution as spans. |
 | **Database Drivers to Instrument** | all five | Which drivers to patch: `pg`, `mysql2`, `mongodb`, `redis`, `ioredis`. |
 | **Instrument File I/O** | `false` | Capture file reads/writes during tool execution as spans. |
+| **OpenRouter Provenance** | `false` | Record which provider, region and model served each OpenRouter call, and its cost. Observation only — see [OpenRouter provenance](#openrouter-provenance). |
 
 ### Spans
 
@@ -197,12 +198,22 @@ added to the error message the model sees.
 
 ### OpenRouter provenance
 
-For every OpenRouter call made inside a governed activity, the node reads
+Off by default. Turn it on with **OpenRouter Provenance** under **Advanced
+Governance** (or, when that option is not set, `OPENBOX_OPENROUTER_PROVENANCE=true`
+in n8n's environment).
+
+When on, for every OpenRouter call made inside a governed activity the node reads
 OpenRouter's record of who actually served it (provider, region, model, tokens,
 cost, fallback attempts) and sends it to OpenBox as an `llm_provenance` span on
 that activity. The record is read after the call returns, with the caller's own
-OpenRouter key, and the run waits for it (at most 12 s) before it closes. Set
-`OPENBOX_OPENROUTER_PROVENANCE=false` in n8n's environment to turn it off.
+OpenRouter key. OpenRouter often publishes it seconds later, so after 3 s the node
+reports what the model response itself carried (provider, model, tokens, cost)
+instead. A run waits only for its own provenance before it closes (at most 5 s);
+a run that made no OpenRouter call does not wait.
+
+The span is **observation only**: it describes a call that has already been
+served, so a policy verdict on it is recorded on the dashboard but never stops
+the run.
 
 ## Limitations and known issues
 
@@ -292,7 +303,7 @@ custom-node/
       node_instrumentation.ts   http / db / file patches
       hitl.ts                   human-in-the-loop polling
       event-sequence.ts         per-run event ordering
-      provenance.ts, residency.ts  OpenRouter routing provenance
+      provenance.ts             OpenRouter routing provenance
       verdict.ts, config.ts, client.ts, error-info.ts, types.ts
   tests/                        vitest suites
   scripts/                      build helpers (clean, copy assets)

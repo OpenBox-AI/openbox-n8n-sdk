@@ -5,7 +5,7 @@
  * handle_wrap_tool_call: ToolStarted → execute tool → ToolCompleted.
  */
 
-import { baseEventFields, buildEvent, evaluate, extractGovernanceBlocked, sendOrphanClosure, Turn } from './hooks';
+import { activityOptions, baseEventFields, buildEvent, evaluate, extractGovernanceBlocked, sendOrphanClosure, Turn } from './hooks';
 import { toErrorInfo } from './error-info';
 import {
   clearActivityAbort,
@@ -85,7 +85,7 @@ export async function handleWrapToolCall(
     },
     mw._client.executeFunctions,
     turn.workflowId,
-    { hitl: mw._config.hitl, onApiError: mw._config.onApiError, logger: mw._config.logger, requestTimeoutMs: mw._config.governanceTimeout * 1000 },
+    activityOptions(mw),
   );
 
   // ── Execute tool ─────────────────────────────────────────────────────────────

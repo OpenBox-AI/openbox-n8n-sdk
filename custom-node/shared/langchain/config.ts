@@ -49,6 +49,12 @@ export interface OpenBoxLangChainMiddlewareOptions {
   instrumentDatabases?: boolean;
   /** Per-driver instrumentation allowlist. Takes precedence over instrumentDatabases. */
   databases?: Set<DatabaseDriverName>;
+  /**
+   * Report OpenRouter routing provenance (`llm_provenance` spans). Off by
+   * default; when unset, OPENBOX_OPENROUTER_PROVENANCE=true turns it on.
+   * Observation only — a verdict on these spans is never enforced.
+   */
+  openRouterProvenance?: boolean;
   logger?: Logger;
 }
 
@@ -78,6 +84,7 @@ export interface GovernanceConfig {
   instrumentFileIo: boolean;
   instrumentDatabases: boolean;
   databases: Set<DatabaseDriverName>;
+  openRouterProvenance: boolean;
   logger: Logger;
 }
 
@@ -88,6 +95,13 @@ function envNumber(name: string): number | undefined {
   if (raw == null || raw.trim() === '') return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? n : undefined;
+}
+
+/** True only for an explicit 1/true/yes/on. */
+export function envFlag(name: string): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const env = (require('process') as typeof import('process')).env;
+  return ['1', 'true', 'yes', 'on'].includes((env[name] ?? '').trim().toLowerCase());
 }
 
 /**
@@ -136,6 +150,7 @@ export function mergeConfig(opts: OpenBoxLangChainMiddlewareOptions): Governance
     instrumentFileIo: opts.instrumentFileIo ?? false,
     instrumentDatabases: opts.instrumentDatabases ?? true,
     databases,
+    openRouterProvenance: opts.openRouterProvenance ?? envFlag('OPENBOX_OPENROUTER_PROVENANCE'),
     logger: opts.logger ?? consoleLogger,
   };
 }

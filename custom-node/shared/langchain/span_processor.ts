@@ -82,6 +82,8 @@ export interface RegisterActivityOptions {
   logger: Logger;
   /** GovernanceConfig.governanceTimeout converted to ms. */
   requestTimeoutMs: number;
+  /** GovernanceConfig.openRouterProvenance — report OpenRouter routing provenance. Default false. */
+  openRouterProvenance?: boolean;
 }
 
 interface ActiveEntry {
@@ -92,6 +94,7 @@ interface ActiveEntry {
   onApiError: OnApiError;
   logger: Logger;
   requestTimeoutMs: number;
+  openRouterProvenance: boolean;
 }
 
 // Global registry keyed by activityId — only one entry active at a time per LLM call
@@ -624,19 +627,25 @@ function patchFetch(): void {
 //
 // OpenRouter decides per call which upstream provider serves a model request,
 // and publishes the answer at GET /api/v1/generation?id=<gen-id>: provider,
-// region, cost, tokens, fallback attempts. For every OpenRouter call made in a
-// governed activity, that record is read after the activity closes and sent as
-// an `llm_provenance` span on it (as the OpenRouter TS SDK does), so it lands
-// inside the session before WorkflowCompleted. The lookup uses the caller's own
-// OpenRouter key, read off the call; set OPENBOX_OPENROUTER_PROVENANCE=false to
-// turn it off.
+// region, cost, tokens, fallback attempts. When provenance is on (the node's
+// OpenRouter Provenance option, else OPENBOX_OPENROUTER_PROVENANCE=true; off by
+// default), that record is read for every OpenRouter call made in a governed
+// activity, after the activity closes, and sent as an `llm_provenance` span on
+// it (as the OpenRouter TS SDK does). The lookup uses the caller's own
+// OpenRouter key, read off the call.
+//
+// Observation only: the record describes a call that has already been served,
+// so a verdict on the span is recorded, never enforced.
+//
+// A run's close waits only for its own lookups, so it lands inside the session
+// before WorkflowCompleted (Core drops spans that arrive after it). Each lookup
+// gives up on OpenRouter's record after ROUTING_LOOKUP_BUDGET_MS and reports
+// what the response itself carried instead, so the wait stays short.
 
-const _procMod = 'process';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const _env: Record<string, string | undefined> = (require(_procMod) as typeof import('process')).env;
-
-/** Cap on how long a run's close waits for outstanding provenance. */
-export const ROUTING_DRAIN_CAP_MS = 12_000;
+/** How long a lookup waits for OpenRouter's generation record before using the response. */
+export const ROUTING_LOOKUP_BUDGET_MS = 3_000;
+/** Cap on how long a run's close waits for its own provenance (lookup + sending the span). */
+export const ROUTING_DRAIN_CAP_MS = ROUTING_LOOKUP_BUDGET_MS + 2_000;
 
 interface PendingRouting {
   generationId: string;
@@ -651,13 +660,8 @@ interface PendingRouting {
 
 /** Model calls whose provenance is due once their activity closes, by activity. */
 const _pendingRouting = new Map<string, PendingRouting[]>();
-/** Lookups in flight; a run drains them before it closes. */
-const _routingJobs = new Set<Promise<RoutingProvenance | null>>();
-
-export function routingProvenanceEnabled(): boolean {
-  const value = (_env.OPENBOX_OPENROUTER_PROVENANCE ?? '').trim().toLowerCase();
-  return !['0', 'false', 'no', 'off'].includes(value);
-}
+/** Lookups in flight, by run; a run drains only its own before it closes. */
+const _routingJobs = new Map<string, Set<Promise<RoutingProvenance | null>>>();
 
 /** An OpenRouter model call (not the generation lookup itself). */
 export function isOpenRouterModelCall(url: string): boolean {
@@ -734,11 +738,11 @@ function noteOpenRouterCall(
     authorization: string | null;
   },
 ): void {
-  if (!routingProvenanceEnabled() || !isOpenRouterModelCall(call.url)) return;
   const entry = _activeActivities.get(activityId);
+  if (entry == null || !entry.openRouterProvenance || !isOpenRouterModelCall(call.url)) return;
   const apiKey = bearerKey(call.authorization);
   const generationId = extractGenerationId(call.generationIdHeader, call.responseBody);
-  if (entry == null || apiKey == null || generationId == null) return;
+  if (apiKey == null || generationId == null) return;
   const list = _pendingRouting.get(activityId) ?? [];
   list.push({
     generationId,
@@ -792,14 +796,16 @@ export function buildProvenanceSpanData(
 function beginRoutingAttestation(activityId: string): void {
   const pending = _pendingRouting.get(activityId);
   _pendingRouting.delete(activityId);
-  if (pending == null || !routingProvenanceEnabled()) return;
+  if (pending == null) return;
   for (const call of pending) {
+    const runId = call.entry.ctx.run_id;
     const job = (async (): Promise<RoutingProvenance | null> => {
       const fromRecord = await fetchGenerationRecord(call.generationId, call.requested, {
         apiKey: call.apiKey,
         baseUrl: call.baseUrl,
         // The original fetch: our own lookup must never be traced.
         fetchImpl: _originalFetch ?? undefined,
+        deadline: Date.now() + ROUTING_LOOKUP_BUDGET_MS,
       }, call.requestedModel);
       // OpenRouter can take half a minute to publish the record; the response
       // itself still says which model and provider served the call, and what
@@ -812,6 +818,7 @@ function beginRoutingAttestation(activityId: string): void {
         );
         return null;
       }
+      // Observation only (`enforce: false`): the call was already served.
       await evaluateHookSpan(
         call.entry,
         buildProvenanceSpanData(activityId, record, fromRecord != null ? 'generation_record' : 'response'),
@@ -819,21 +826,37 @@ function beginRoutingAttestation(activityId: string): void {
       ).catch(() => { /* evidence; never fails the run */ });
       return record;
     })();
-    _routingJobs.add(job);
-    void job.catch(() => null).finally(() => _routingJobs.delete(job));
+    let jobs = _routingJobs.get(runId);
+    if (jobs == null) {
+      jobs = new Set();
+      _routingJobs.set(runId, jobs);
+    }
+    jobs.add(job);
+    const runJobs = jobs;
+    void job.catch(() => null).finally(() => {
+      runJobs.delete(job);
+      if (runJobs.size === 0 && _routingJobs.get(runId) === runJobs) _routingJobs.delete(runId);
+    });
   }
 }
 
+/** Runs with provenance still being collected (test and diagnostics seam). */
+export function pendingRoutingRuns(): string[] {
+  return [..._routingJobs.keys()];
+}
+
 /**
- * Wait for outstanding provenance, capped: a record that never appears must
- * not hold a run open. Called before a run closes, so the evidence is part of
- * the session.
+ * Wait for this run's outstanding provenance, capped: a record that never
+ * appears must not hold a run open. Called before the run closes, so the
+ * evidence is part of the session. Other runs' lookups are never waited on,
+ * and a run that made no OpenRouter call returns at once.
  */
-export async function drainRoutingAttestations(capMs: number = ROUTING_DRAIN_CAP_MS): Promise<void> {
-  if (_routingJobs.size === 0) return;
+export async function drainRoutingAttestations(runId: string, capMs: number = ROUTING_DRAIN_CAP_MS): Promise<void> {
+  const jobs = _routingJobs.get(runId);
+  if (jobs == null || jobs.size === 0) return;
   let settled = false;
   await Promise.race([
-    Promise.allSettled([..._routingJobs]).then(() => {
+    Promise.allSettled([...jobs]).then(() => {
       settled = true;
     }),
     new Promise<void>((resolve) => {
@@ -1161,6 +1184,7 @@ export function registerActivity(
     onApiError: opts.onApiError,
     logger: opts.logger,
     requestTimeoutMs: opts.requestTimeoutMs,
+    openRouterProvenance: opts.openRouterProvenance ?? false,
   });
 }
 

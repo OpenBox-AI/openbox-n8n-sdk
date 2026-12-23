@@ -4,13 +4,16 @@
  * generation record (with the caller's own key) and sends it to Core as an
  * `llm_provenance` hook span.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { mergeConfig } from '../shared/langchain/config';
 import {
+  ROUTING_LOOKUP_BUDGET_MS,
   drainRoutingAttestations,
   extractGenerationId,
+  getActivityAbortReason,
   isOpenRouterModelCall,
+  pendingRoutingRuns,
   registerActivity,
   runWithActivity,
   setupSpanProcessorInstrumentation,
@@ -91,7 +94,7 @@ describe('provenance span', () => {
         }),
       },
     };
-    const config = mergeConfig({});
+    const config = mergeConfig({ openRouterProvenance: true });
     registerActivity(
       'act-llm',
       {
@@ -107,7 +110,7 @@ describe('provenance span', () => {
       },
       executeFunctions as never,
       'wf-1',
-      { hitl: config.hitl, onApiError: 'fail_open', logger: config.logger, requestTimeoutMs: 1000 },
+      { hitl: config.hitl, onApiError: 'fail_open', logger: config.logger, requestTimeoutMs: 1000, openRouterProvenance: true },
     );
 
     const response = await runWithActivity('act-llm', () =>
@@ -121,7 +124,7 @@ describe('provenance span', () => {
     expect(await response.json()).toEqual(COMPLETION);
 
     await unregisterActivity('act-llm');
-    await drainRoutingAttestations();
+    await drainRoutingAttestations('run-1');
 
     // The lookup used the caller's own key.
     expect(lookups).toEqual([
@@ -147,40 +150,13 @@ describe('provenance span', () => {
     });
   });
 
-  it('falls back to the response when OpenRouter has not published the record yet', async () => {
+  it('falls back to the response when OpenRouter has not published the record by the deadline', async () => {
     recordPublished = false;
-    const coreCalls: Array<Record<string, unknown>> = [];
-    const executeFunctions = {
-      getCredentials: async () => ({ apiKey: 'obx_live_test' }),
-      getNode: () => ({ name: 'OpenBox Agent' }),
-      helpers: {
-        httpRequest: vi.fn(async (options: { body?: Buffer }) => {
-          coreCalls.push(JSON.parse(options.body!.toString('utf-8')) as Record<string, unknown>);
-          return JSON.stringify({ verdict: 'allow' });
-        }),
-      },
-    };
-    const config = mergeConfig({});
-    registerActivity(
-      'act-late',
-      {
-        source: 'workflow-telemetry', workflow_id: 'wf-2', run_id: 'run-2', workflow_type: 'n8n.Agent.Test',
-        task_queue: 'n8n', session_id: undefined, event_type: 'ActivityStarted', activity_id: 'act-late', activity_type: 'llm_call',
-      },
-      executeFunctions as never,
-      'wf-2',
-      { hitl: config.hitl, onApiError: 'fail_open', logger: config.logger, requestTimeoutMs: 1000 },
-    );
-    const response = await runWithActivity('act-late', () =>
-      fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: { authorization: 'Bearer sk-or-test' },
-        body: JSON.stringify({ model: 'openai/gpt-4o-mini', messages: [] }),
-      }),
-    );
-    await response.json();
-    await unregisterActivity('act-late');
-    await drainRoutingAttestations();
+    const { coreCalls } = await governedOpenRouterCall('act-late', 'run-2');
+    const startedAt = Date.now();
+    await drainRoutingAttestations('run-2');
+    // The lookup stops at its budget instead of running the full backoff (~9 s).
+    expect(Date.now() - startedAt).toBeLessThan(ROUTING_LOOKUP_BUDGET_MS + 1_500);
 
     const provenance = (coreCalls.at(-1)!.spans as Array<Record<string, unknown>>)[0];
     expect(provenance.hook_type).toBe('llm_provenance');
@@ -192,4 +168,102 @@ describe('provenance span', () => {
       'openbox.provenance.source': 'response',
     });
   }, 30_000);
+
+  it('is off by default: no lookup and no provenance span', async () => {
+    recordPublished = true;
+    lookups.length = 0;
+    const { coreCalls } = await governedOpenRouterCall('act-off', 'run-off', false);
+    expect(pendingRoutingRuns()).not.toContain('run-off');
+    await drainRoutingAttestations('run-off');
+    expect(lookups).toHaveLength(0);
+    const hookTypes = coreCalls.map((c) => (c.spans as Array<Record<string, unknown>>)[0].hook_type);
+    expect(hookTypes).toEqual(['http_request', 'http_request']);
+  });
+
+  it("a run's close never waits for another run's provenance", async () => {
+    recordPublished = false;
+    await governedOpenRouterCall('act-slow', 'run-slow');
+    expect(pendingRoutingRuns()).toContain('run-slow');
+
+    // Another run, with or without its own OpenRouter calls, closes at once.
+    const startedAt = Date.now();
+    await drainRoutingAttestations('run-other');
+    expect(Date.now() - startedAt).toBeLessThan(50);
+    expect(pendingRoutingRuns()).toContain('run-slow');
+
+    await drainRoutingAttestations('run-slow');
+    expect(pendingRoutingRuns()).not.toContain('run-slow');
+  }, 30_000);
+
+  it('is observation only: a BLOCK on the provenance span stops nothing', async () => {
+    recordPublished = true;
+    const { coreCalls } = await governedOpenRouterCall('act-block', 'run-block', true, 'block');
+    await expect(drainRoutingAttestations('run-block')).resolves.toBeUndefined();
+    expect((coreCalls.at(-1)!.spans as Array<Record<string, unknown>>)[0].hook_type).toBe('llm_provenance');
+    expect(getActivityAbortReason('act-block')).toBeUndefined();
+  });
 });
+
+describe('provenance setting', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('is off by default, on with OPENBOX_OPENROUTER_PROVENANCE=true, and the node option wins', () => {
+    vi.stubEnv('OPENBOX_OPENROUTER_PROVENANCE', '');
+    expect(mergeConfig({}).openRouterProvenance).toBe(false);
+    vi.stubEnv('OPENBOX_OPENROUTER_PROVENANCE', 'false');
+    expect(mergeConfig({}).openRouterProvenance).toBe(false);
+    vi.stubEnv('OPENBOX_OPENROUTER_PROVENANCE', 'true');
+    expect(mergeConfig({}).openRouterProvenance).toBe(true);
+    expect(mergeConfig({ openRouterProvenance: false }).openRouterProvenance).toBe(false);
+    vi.stubEnv('OPENBOX_OPENROUTER_PROVENANCE', '');
+    expect(mergeConfig({ openRouterProvenance: true }).openRouterProvenance).toBe(true);
+  });
+});
+
+/**
+ * One OpenRouter call in a governed activity of `runId`, then the activity
+ * closes. Core answers `allow`, or `provenanceVerdict` to the provenance span.
+ */
+async function governedOpenRouterCall(
+  activityId: string,
+  runId: string,
+  openRouterProvenance = true,
+  provenanceVerdict = 'allow',
+): Promise<{ coreCalls: Array<Record<string, unknown>> }> {
+  const coreCalls: Array<Record<string, unknown>> = [];
+  const executeFunctions = {
+    getCredentials: async () => ({ apiKey: 'obx_live_test' }),
+    getNode: () => ({ name: 'OpenBox Agent' }),
+    helpers: {
+      httpRequest: vi.fn(async (options: { body?: Buffer }) => {
+        const payload = JSON.parse(options.body!.toString('utf-8')) as Record<string, unknown>;
+        coreCalls.push(payload);
+        const hookType = (payload.spans as Array<Record<string, unknown>>)[0].hook_type;
+        return JSON.stringify({ verdict: hookType === 'llm_provenance' ? provenanceVerdict : 'allow', reason: 'test' });
+      }),
+    },
+  };
+  const config = mergeConfig({ openRouterProvenance });
+  registerActivity(
+    activityId,
+    {
+      source: 'workflow-telemetry', workflow_id: `wf-${runId}`, run_id: runId, workflow_type: 'n8n.Agent.Test',
+      task_queue: 'n8n', session_id: undefined, event_type: 'ActivityStarted', activity_id: activityId, activity_type: 'llm_call',
+    },
+    executeFunctions as never,
+    `wf-${runId}`,
+    { hitl: config.hitl, onApiError: 'fail_open', logger: config.logger, requestTimeoutMs: 1000, openRouterProvenance },
+  );
+  const response = await runWithActivity(activityId, () =>
+    fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer sk-or-test' },
+      body: JSON.stringify({ model: 'openai/gpt-4o-mini', messages: [] }),
+    }),
+  );
+  await response.json();
+  await unregisterActivity(activityId);
+  return { coreCalls };
+}
